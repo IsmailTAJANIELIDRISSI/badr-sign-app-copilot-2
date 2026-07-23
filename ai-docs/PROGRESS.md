@@ -4,6 +4,22 @@ _Populated as we work. Each entry = problem + solution + files changed._
 
 ---
 
+## 2026-07-23 — Fix: Outlook auto-attach failed — RELATIVE paths (not encoding)
+
+**Problem:** The "Envoyer par email" button always fell back to clipboard/Ctrl+V. A diagnostic (surface the real COM error + elevation) showed: **not** elevation (`Administrator: no`), but `Ce chemin d'accès n'existe pas` ("path does not exist") from `Attachments.Add`.
+
+**Root cause (the real one):** `findLtaPdfs` built paths with `path.join(config.directories.signedLtas, …)`, and `signedLtas` is **`./outputs` (relative)**. So Outlook received relative paths like `outputs\LTA N° … \DUM 1 ….pdf`. `Test-Path` passed (PowerShell's cwd was the project root) so the guard let it through, but **`Outlook.Attachments.Add` resolves a relative path against its OWN working directory**, not ours — so it couldn't find the file and threw "path does not exist". A misleading French error that looked like an encoding problem but wasn't: the `°` is a plain U+00B0 and was never corrupted.
+
+**Fix (`server/index.js`):** `findLtaPdfs` now returns **absolute** paths (`path.resolve(config.directories.signedLtas)` for the base and `path.resolve(folder, n)` per file). Proven against the real folder: `ATTACHED=3`, `METHOD=com`.
+
+**Also kept from the investigation** (defensive, not the fix): the temp `.ps1` is written **UTF-16LE + BOM** (the encoding Windows PowerShell reads natively), and the endpoint returns `comErr` + `elevated`, surfaced in the UI clipboard-fallback alert for future diagnosis.
+
+**Operational note:** the app spawns its API as plain `node server/index.js` with **no hot-reload**, and it sometimes leaves the old server alive on exit (zombies seen 2 days old). Twice this caused a "fixed but still failing" illusion because the app was talking to a stale server on port 3001. Killing the stale `node …/server/index.js` processes + a full relaunch is required to load server changes. **Follow-up worth doing:** have `electron/main.js` free port 3001 before spawning its own server.
+
+**Files changed:** `server/index.js` (+ diagnostic in `src/App.jsx`).
+
+---
+
 ## 2026-07-22 — "Envoyer par email": make it work with BOTH classic AND new Outlook
 
 **Problem:** The first version drove classic Outlook via COM only. On a machine where COM was unavailable (the **new Outlook / web app has no COM interface at all**, or classic runs at a different elevation than the app) the button failed with "Could not open an Outlook draft".
