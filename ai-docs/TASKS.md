@@ -4,6 +4,16 @@
 
 ## Recently Completed
 
+### ✅ Human-like timing (2026-12-16)
+
+The signing rhythm was perfectly even (instant typing, fixed waits), which is the only thing that could look automated to BADR/ADII — the browser itself is a real Edge profile and shows no bot fingerprint, and competitors can't see the session anyway. New `server/human.js` adds randomized pauses, key-by-key typing and a variable per-DUM think-time, wired into the central click/fill helpers and login. Off with `HUMAN_TIMING=false`. Verified in headless Edge (off = instant, on = ~1.2 s typing / 0.4–1.1 s pauses / 5–10 s think, randomized). Adds a few seconds per DUM. See PROGRESS.md.
+
+**Still open (competitor exposure, NOT timing):** the GitHub repo `IsmailTAJANIELIDRISSI/badr-sign-app-copilot-2` is still **public** — it exposes the whole bot, BADR page dumps with real shipper data in `.github/copilot-instructions.md`, recipient lists in `.env.example`, and the old Gmail app password in history. Make it private (set up the device's pull auth first) and scrub those files.
+
+### ⚠️ BADR overload: patient waits + retry instead of failing DUMs (2026-12-16, to validate on the device)
+
+Under December/January load, VALIDER was declared successful while BADR was still processing, so SIGNER hit the `j_id_9_blocker` overlay for 120 s and the DUM failed, putting the LTA in PROBLEM. Now VALIDER, SIGNER and Oui wait for BADR to be idle (up to 5 min) and never click through the overlay. The Documents and Préapurement reads wait too. A slowness failure is retried from Accueil with a pause, and if it still fails it is retried again at the end of the LTA after 60 s. Nothing is redone once Oui was clicked. Tunable: `BADR_BUSY_WAIT_MS`, `BADR_BUSY_RETRY_PAUSE_MS`, `BADR_SECOND_PASS_PAUSE_MS`. **Validate on the device:** look for `⏳ BADR busy`, `⟳ DEFERRED`, `⟳ Second pass` in LTA logs during a peak. See PROGRESS.md.
+
 ### 🚨 URGENT — new Gmail app password is on a PUBLIC GitHub repo (2026-10-13)
 
 The rotated app password was put into the tracked `.env.example` and pushed (`origin/main` has it; repo `IsmailTAJANIELIDRISSI/badr-sign-app-copilot-2` is public; the old one is in history too). **Revoke it now** (Google → Sécurité → Mots de passe des applications), create a new one, put it ONLY in each PC's `.env`, and check the account's recent activity. `.env.example` now carries the placeholder `your-gmail-app-password` (uncommitted — commit it, without any real secret). See PROGRESS.md.

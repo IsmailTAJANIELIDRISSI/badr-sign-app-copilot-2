@@ -4,6 +4,52 @@ _Populated as we work. Each entry = problem + solution + files changed._
 
 ---
 
+## 2026-12-16 — Human-like timing so the work rhythm doesn't look mechanical
+
+**Why:** the signing cadence was perfectly even (a DUM roughly every ~90 s, instant field fills, fixed waits). Nothing about the *browser* looks automated — it is a real Microsoft Edge launched with a real user profile and attached over CDP, so `navigator.webdriver` is false and the user-agent / TLS are a normal user's; competitors can't see the BADR session at all. The only thing that could stand out, and only to BADR/ADII, is that regular rhythm. This change makes the rhythm natural without touching the browser identity.
+
+**What was clarified for the user:** stealth/anti-fingerprint tricks would only hide the automation from the Douane (who own the session), not from competitors — the real competitor exposure is the still-public GitHub repo (`badr-sign-app-copilot-2`), handled separately. So this change is deliberately about timing only.
+
+**Fix (new `server/human.js`, wired into `server/automation.js` + `server/badrConnection.js`, `server/config.js`):**
+- `rand`, `humanPause` (small random pause, default 350–1400 ms), `humanThink` (per-DUM "think time", default 1.5–6 s, with a 1-in-6 chance of an extra 2–5 s), `humanType` (clear + `pressSequentially` with a 60–180 ms per-key delay; falls back to `fill` if a PrimeFaces input rejects key events).
+- Applied at the central choke points so coverage is broad with few edits: `clickFirst` (hesitation before every menu/tab/button click), `fillFirst` (key-by-key typing of the search form), and `clickWhenBadrReady` (hesitation before the high-value VALIDER / SIGNER / Oui clicks). A `humanThink` runs once before each DUM — the main cadence-breaker. Login (`fillAndVerify`) now types the password key-by-key and pauses before submitting.
+- All of it is a **no-op when `HUMAN_TIMING=false`**, restoring the exact old deterministic timing instantly.
+- Interacts cleanly with the 2026-12-16 busy-wait work: the human pauses are small next to the `waitForBadrIdle` waits and don't change retry/second-pass logic.
+
+**New optional `.env` keys:** `HUMAN_TIMING` (true), `HUMAN_ACTION_MIN_MS`/`MAX_MS` (350/1400), `HUMAN_TYPE_MIN_MS`/`MAX_MS` (60/180), `HUMAN_THINK_MIN_MS`/`MAX_MS` (1500/6000).
+
+**Cost:** each DUM is a few seconds slower (think time + typing + small pauses) — roughly 5–12 s added per DUM, deliberately variable. Lower the THINK values to trade naturalness for speed.
+
+**Verified (headless real Edge, no BADR):** with `HUMAN_TIMING=false` typing is an instant fill and the pauses are 0 ms; with it on, typing "186174" took ~1.1–1.3 s key-by-key, the action pause landed in 0.4–1.1 s, and the think time was 5.6 s then 9.7 s on two runs (randomized, not fixed) — field value correct in every case. `node --check` OK on all touched files.
+
+**Files changed:** `server/human.js` (new), `server/automation.js`, `server/badrConnection.js`, `server/config.js`, `.env.example`.
+
+---
+
+## 2026-12-16 — BADR under heavy load (December / January): wait patiently instead of failing DUMs
+
+**Problem (device log, LTA `065-55974505`, DUM 20):** BADR was overloaded: declaration load 18 s, Documents/Préapurement tables empty for 3–4 reads, then `✓ VALIDER clicked` → `✓ Validation successful` **1.5 s later** (fixed pause, no check that BADR had finished). The validation request was still running, so BADR's `#j_id_9_blocker` overlay (class `ui-helper-hidden` but displayed) stayed over the page and `SIGNER` failed with `locator.click: Timeout 120000ms exceeded … j_id_9_blocker intercepts pointer events`. The DUM was marked failed straight away (only BADR internal errors / form-not-ready were retried), DUM 15 likewise, there were no CSV entries to reprint from, and the LTA went to **PROBLEM** (18/20) with a failure email.
+
+**Fix (`server/automation.js`, `server/config.js`):**
+- **`waitForBadrIdle`**: polls until BADR's blockUI overlay (computed style, same test as `waitForNoBlockingOverlay`) and the "Traitement en cours" spinner are gone for 2 polls in a row, up to `config.busy.waitMs` (default **5 min**). Logs `⏳ BADR busy (<stage>) — waiting Ns…` every 30 s and `✓ BADR idle again after Ns`, so a slow BADR is visible in the LTA log.
+- **`clickWhenBadrReady`**: waits for idle, then clicks with a short 15 s timeout, and repeats until the budget runs out. It **never force-clicks through the overlay**, so it never signs while BADR's previous request is still running. If BADR never frees up it throws `BADR_BUSY: …`. Used for **VALIDER**, **SIGNER** and the **Oui** confirmation (max 2 min for Oui).
+- **VALIDER** now waits for BADR to be idle before checking for an error message and logging "Validation successful". If BADR is still busy after the wait, it throws `BADR_BUSY` (retryable).
+- **Documents / Préapurement**: wait for idle before and after opening the tab and between reads; up to **10 reads** instead of 6.
+- **`isBadrSlowError`** classifies these as slowness: `BADR_BUSY`, Playwright timeouts, "intercepts pointer events", `net::ERR_`, menu/SIGNER/VALIDER/Oui not clickable, documents or préapurement lot not found, and a shipper field that was read back empty. Not counted as slowness: a real shipper mismatch, already-signed, browser closed.
+- **In-place retry**: a slowness error now retries the DUM from Accueil like an internal error does (3 attempts). Before each retry it pauses `retryPauseMs × attempt` (default 15 s, then 30 s), and a slow reload during recovery doesn't abort the retry.
+- **Second pass per LTA**: a DUM that still failed on slowness is logged `⟳ DEFERRED - DUM n …` (not `✗ FAILED`, so the UI's live counter doesn't count it). After the other DUMs of the LTA it is retried once more after `secondPassPauseMs` (default **60 s**), with 2 attempts. Its pass-1 result is replaced by the final one, then the usual already-signed / missing-PDF recovery passes and READY/PROBLEM run as before.
+- **Safety**: as soon as a click on **Oui** is attempted (`signDeclaration(…, onConfirmed)`), the DUM may be signed on BADR. From then on it is **never** redone from scratch or deferred, and the existing behaviour applies (already-signed → CSV reprint).
+
+**New optional `.env` keys:** `BADR_BUSY_WAIT_MS` (300000), `BADR_BUSY_RETRY_PAUSE_MS` (15000), `BADR_SECOND_PASS_PAUSE_MS` (60000).
+
+**Verified (no BADR access from the dev PC):** headless Edge against a fake page reproducing the log (`#j_id_9_blocker.ui-helper-hidden` displayed over `#secure_2018`). Overlay for 6 s → the click waited and landed once at 6.3 s. Permanent overlay → `BADR_BUSY` after the budget and **no click went through**. Idle page → no wait. Classification checked on the exact 2026-12-16 error text plus the negative cases. `node --check` OK. **To check on the device during a peak:** `⏳ BADR busy` / `⟳ DEFERRED` / `⟳ Second pass` lines in the LTA log, and fewer PROBLEM LTAs.
+
+**Note:** the chrono watchdog (`LTA_STALL_MINUTES`, 5 min) may still send a "looks stuck" alert while a DUM waits a long time for BADR. That is informational only; the job keeps going.
+
+**Files changed:** `server/automation.js`, `server/config.js`.
+
+---
+
 ## 2026-10-13 — Gmail import: newer emails attach a plain "generated_excel.xlsx" (no ref in the name)
 
 **Problem (device):** `235-98898074` and `607-55998445` → "Email trouvé dans Gmail mais aucune pièce .xlsx nommée avec la ref", although the `LTA Complet - 5eme LTA - 235-98898074` mail (12/10 12:41) clearly carries the Excel. Device log: `candidate uid=10529 … attachments=5eme LTA - 235-98898074.pdf` — the xlsx wasn't even listed. **Cause:** the generator now names the Excel **`generated_excel.xlsx`** (email body: "Fichier joint: generated_excel.xlsx"; older mails: `generated_excel - <ref>.xlsx`), and `findXlsxParts` only accepted an `.xlsx` whose name contained the ref (a rule inherited from the COM version). (`607-56488121`, still sent with the ref in the name, worked.) Also the old diagnostic only listed attachments whose names came from the MIME-header fallback, hiding named ones.

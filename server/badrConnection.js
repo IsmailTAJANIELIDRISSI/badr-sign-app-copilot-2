@@ -3,6 +3,7 @@ import { spawn } from "child_process";
 import { chromium } from "playwright";
 import { config } from "./config.js";
 import { logger } from "./logger.js";
+import { humanPause, humanType } from "./human.js";
 
 export class BADRConnection {
   constructor() {
@@ -48,8 +49,7 @@ export class BADRConnection {
   async fillAndVerify(selector, value) {
     const field = this.page.locator(selector);
     await field.waitFor({ state: "visible", timeout: config.timeout });
-    await field.fill("");
-    await field.fill(String(value));
+    await humanType(field, value); // type key-by-key (instant fill when disabled)
     const current = await field.inputValue();
     if (current !== String(value)) {
       await field.fill("");
@@ -68,6 +68,7 @@ export class BADRConnection {
         "#connexionForm\\:pwdConnexionId",
         config.badr.password,
       );
+      await humanPause(this.page, 400, 1500); // pause before submitting, as a person would
       await this.page.click("#connexionForm\\:login");
       await this.page.waitForTimeout(5000);
 
