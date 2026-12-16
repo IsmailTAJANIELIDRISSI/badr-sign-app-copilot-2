@@ -2,6 +2,7 @@ import path from "path";
 import os from "os";
 import fs from "fs-extra";
 import { config } from "./config.js";
+import { humanPause, humanThink, humanType } from "./human.js";
 import { BADRConnection } from "./badrConnection.js";
 import {
   sendLtaReadyEmail,
@@ -285,6 +286,36 @@ const isFormNotReadyError = (error) =>
     String(error?.message || ""),
   );
 
+// Thrown when BADR stays "busy" (blockUI overlay / Traitement en cours) longer
+// than config.busy.waitMs before a critical click.
+const BADR_BUSY_PREFIX = "BADR_BUSY";
+
+/**
+ * True for failures that come from BADR being slow / overloaded (December /
+ * January peaks) rather than from wrong data: a click or navigation timing
+ * out, a menu/tab/table that hadn't rendered yet, the busy overlay never
+ * clearing. Such a DUM is worth retrying from Accueil after a pause — only
+ * when it was NOT yet signed (the caller checks that).
+ *
+ * Deliberately NOT included: a shipper mismatch with a real (non-empty) value,
+ * already-signed, browser closed — those are not slowness.
+ */
+const isBadrSlowError = (error) => {
+  const msg = String(error?.message || "");
+  return (
+    msg.includes(BADR_BUSY_PREFIX) ||
+    error?.name === "TimeoutError" ||
+    /Timeout \d+ms exceeded/i.test(msg) ||
+    /intercepts pointer events/i.test(msg) ||
+    /net::ERR_|Navigation failed|frame was detached/i.test(msg) ||
+    /Could not open DEDOUANEMENT menu|Could not open 'Modifier une déclaration'/.test(msg) ||
+    /Could not click SIGNER|Could not confirm SIGNER dialog|Could not click declaration VALIDER action/.test(msg) ||
+    /Required annexed documents not found|Preapurement lot '.*' not found/.test(msg) ||
+    // Shipper field read back empty = page not rendered yet, not a mismatch.
+    /Shipper mismatch\. expected='.*' actual=''$/.test(msg)
+  );
+};
+
 /**
  * Extract the definitive reference from the declaration header table.
  * Returns { bureau, regime, year, serie, key } or null if not found.
@@ -375,6 +406,7 @@ const recoverFromBadrInternalError = async (conn, onLog) => {
 const clickFirst = async (page, selectors) => {
   const hit = await firstVisible(page, selectors);
   if (!hit) return false;
+  await humanPause(page); // brief hesitation before clicking, like a person
   await hit.loc.click();
   return true;
 };
@@ -382,8 +414,8 @@ const clickFirst = async (page, selectors) => {
 const fillFirst = async (page, selectors, value) => {
   const hit = await firstVisible(page, selectors);
   if (!hit) return false;
-  await hit.loc.fill("");
-  await hit.loc.fill(String(value));
+  await humanPause(page, 150, 600);
+  await humanType(hit.loc, value); // type key-by-key (instant fill when disabled)
   return true;
 };
 
@@ -439,6 +471,142 @@ const waitForNoBlockingOverlay = async (page, timeoutMs = 90000) => {
     await page.waitForTimeout(200);
   }
   return false;
+};
+
+// Spinner shown inside BADR's blockUI while an AJAX request is being processed.
+const BADR_BUSY_SPINNER_SELECTORS = [
+  "#j_id_9:has-text('Traitement en cours')",
+  "div.ui-blockui-content:has-text('Traitement en cours')",
+  "div.ui-blockui-content img[src*='ajax-loading']",
+];
+
+/** One-shot probe: is BADR's blocking overlay or busy spinner up right now? */
+const isBadrBusyNow = async (page) => {
+  const overlay = await page
+    .evaluate(() => {
+      const candidates = document.querySelectorAll(
+        "#j_id_9_blocker, .ui-widget-overlay.ui-blockui, .ui-blockui.ui-widget-overlay",
+      );
+      for (const el of candidates) {
+        const st = window.getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden") continue;
+        if (st.pointerEvents === "none") continue;
+        if (Number(st.opacity) === 0) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) continue;
+        return true;
+      }
+      return false;
+    })
+    .catch(() => false);
+  if (overlay) return true;
+  return !!(await firstVisible(page, BADR_BUSY_SPINNER_SELECTORS, 80));
+};
+
+/**
+ * Wait (patiently) until BADR is idle: no blocking overlay and no
+ * "Traitement en cours" spinner for 2 polls in a row. Under load BADR keeps
+ * its overlay up for minutes; clicking during that time is intercepted by the
+ * overlay and Playwright burns its whole timeout on one click (2026-12-16:
+ * SIGNER failed after 120 s with "j_id_9_blocker intercepts pointer events").
+ *
+ * Logs once when the wait gets long, then every 30 s, so the LTA log shows
+ * that BADR is slow rather than looking frozen.
+ *
+ * @returns {Promise<{idle: boolean, elapsedMs: number}>}
+ */
+const waitForBadrIdle = async (
+  conn,
+  onLog,
+  stage,
+  timeoutMs = config.busy.waitMs,
+) => {
+  const page = conn.page;
+  const start = Date.now();
+  let clearPolls = 0;
+  let lastNotice = 0;
+  while (Date.now() - start < timeoutMs) {
+    await ensureNoBadrInternalError(conn, onLog, `${stage} (busy wait)`);
+    if (await isBadrBusyNow(page)) {
+      clearPolls = 0;
+      const elapsed = Date.now() - start;
+      if (elapsed >= 3000 && elapsed - lastNotice >= 30000) {
+        lastNotice = elapsed;
+        onLog(
+          "debug",
+          `⏳ BADR busy (${stage}) — waiting ${Math.round(elapsed / 1000)}s / max ${Math.round(timeoutMs / 1000)}s...`,
+        );
+      }
+    } else {
+      clearPolls += 1;
+      if (clearPolls >= 2) {
+        const elapsedMs = Date.now() - start;
+        if (elapsedMs >= 5000) {
+          onLog(
+            "debug",
+            `✓ BADR idle again after ${Math.round(elapsedMs / 1000)}s (${stage})`,
+          );
+        }
+        return { idle: true, elapsedMs };
+      }
+    }
+    await page.waitForTimeout(250);
+  }
+  return { idle: false, elapsedMs: Date.now() - start };
+};
+
+/**
+ * Click the first visible match of `selectors`, but only once BADR is idle,
+ * and keep trying (short click timeouts) until `timeoutMs`. Never force-clicks
+ * through the overlay: for VALIDER / SIGNER that would act on a declaration
+ * whose previous request is still in flight.
+ *
+ * Throws a BADR_BUSY error if BADR never became clickable in time, so the DUM
+ * is retried from Accueil instead of failing the LTA.
+ */
+const clickWhenBadrReady = async (
+  conn,
+  onLog,
+  selectors,
+  label,
+  timeoutMs = config.busy.waitMs,
+  onClickAttempt,
+) => {
+  const page = conn.page;
+  const start = Date.now();
+  let lastError = null;
+  let attempts = 0;
+  while (Date.now() - start < timeoutMs) {
+    const remaining = timeoutMs - (Date.now() - start);
+    const { idle } = await waitForBadrIdle(conn, onLog, label, remaining);
+    if (!idle) break;
+
+    const hit = await firstVisible(page, selectors, 1500);
+    if (hit) {
+      attempts += 1;
+      // A short, variable hesitation before a critical click (VALIDER / SIGNER
+      // / Oui) so these high-value actions don't land on a fixed heartbeat.
+      await humanPause(page);
+      onClickAttempt?.();
+      try {
+        await hit.loc.click({ timeout: 15000 });
+        return true;
+      } catch (e) {
+        if (isBrowserClosedError(e)) throw e;
+        lastError = e;
+        onLog(
+          "debug",
+          `${label}: click blocked (attempt ${attempts}) — BADR still busy, waiting...`,
+        );
+      }
+    }
+    await page.waitForTimeout(1000);
+  }
+  const secs = Math.round((Date.now() - start) / 1000);
+  throw new Error(
+    `${BADR_BUSY_PREFIX}: ${label} not clickable after ${secs}s (BADR busy / element missing)` +
+      (lastError ? ` — last error: ${String(lastError.message).split("\n")[0]}` : ""),
+  );
 };
 
 /** BADR hides #secure_imprimer after first click; retries must undo that. */
@@ -1016,11 +1184,13 @@ const checkRequiredDocuments = async (conn, onLog) => {
   );
 
   onLog("debug", "Navigating to Documents tab...");
+  await waitForBadrIdle(conn, onLog, "before Documents tab", 120000);
   await clickFirst(page, [
     "a[href='#mainTab:tab7']",
     "li[role='tab'] a:has-text('Documents')",
   ]);
   await page.waitForTimeout(1000);
+  await waitForBadrIdle(conn, onLog, "Documents tab load", 120000);
   onLog("debug", "✓ Documents tab opened");
 
   onLog("debug", "Checking for required documents (TRANSPORT + FACTURE)...");
@@ -1032,7 +1202,8 @@ const checkRequiredDocuments = async (conn, onLog) => {
   let docLinkBody = "";
   let rowCount = 0;
 
-  for (let attempt = 1; attempt <= 6; attempt++) {
+  const DOC_READ_ATTEMPTS = 10;
+  for (let attempt = 1; attempt <= DOC_READ_ATTEMPTS; attempt++) {
     await ensureNoBadrInternalError(
       conn,
       onLog,
@@ -1077,12 +1248,13 @@ const checkRequiredDocuments = async (conn, onLog) => {
     hasFacture = FACTURE_PATTERNS.some((re) => re.test(combinedBody));
     if (hasTransport && hasFacture) break;
 
-    if (attempt < 6) {
+    if (attempt < DOC_READ_ATTEMPTS) {
       onLog(
         "debug",
-        `Documents not fully detected on attempt ${attempt}/6 (rows=${rowCount}), retrying...`,
+        `Documents not fully detected on attempt ${attempt}/${DOC_READ_ATTEMPTS} (rows=${rowCount}), retrying...`,
       );
       await page.waitForTimeout(700 + attempt * 120);
+      await waitForBadrIdle(conn, onLog, "documents table", 60000);
     }
   }
 
@@ -1105,12 +1277,14 @@ const checkPreapLot = async (conn, expectedLot, onLog) => {
   await ensureNoBadrInternalError(conn, onLog, "preapurement start");
 
   onLog("debug", "Navigating to Preapurement DS tab...");
+  await waitForBadrIdle(conn, onLog, "before Preapurement tab", 120000);
   await clickFirst(page, [
     "a[href='#mainTab:tab3']",
     "li[role='tab'] a:has-text('Preapurement DS')",
     "li[role='tab'] a:has-text('Apurement DS')",
   ]);
   await page.waitForTimeout(1000);
+  await waitForBadrIdle(conn, onLog, "Preapurement tab load", 120000);
   onLog("debug", "✓ Preapurement tab opened");
 
   onLog("debug", "Checking for preapurement lot...", { expected: expectedLot });
@@ -1151,7 +1325,8 @@ const checkPreapLot = async (conn, expectedLot, onLog) => {
   let lastBody = "";
   let lotRefs = [];
 
-  for (let attempt = 1; attempt <= 6; attempt++) {
+  const LOT_READ_ATTEMPTS = 10;
+  for (let attempt = 1; attempt <= LOT_READ_ATTEMPTS; attempt++) {
     await ensureNoBadrInternalError(
       conn,
       onLog,
@@ -1199,12 +1374,13 @@ const checkPreapLot = async (conn, expectedLot, onLog) => {
       };
     }
 
-    if (attempt < 6) {
+    if (attempt < LOT_READ_ATTEMPTS) {
       onLog(
         "debug",
-        `Preapurement lot not matched on attempt ${attempt}/6 — expected='${expectedNormalized}' found=[${lotRefs.join(", ") || "none"}], retrying...`,
+        `Preapurement lot not matched on attempt ${attempt}/${LOT_READ_ATTEMPTS} — expected='${expectedNormalized}' found=[${lotRefs.join(", ") || "none"}], retrying...`,
       );
       await page.waitForTimeout(900 + attempt * 150);
+      await waitForBadrIdle(conn, onLog, "preapurement table", 60000);
     }
   }
 
@@ -1269,18 +1445,34 @@ const clickSecondValidate = async (conn, onLog) => {
   await ensureNoBadrInternalError(conn, onLog, "second validate start");
 
   onLog("debug", "Clicking VALIDER button...");
-  const clicked = await clickFirst(page, [
-    "#secure__2003",
-    "a[id*='2003']:has-text('VALIDER')",
-    "a.ui-menuitem-link:has-text('VALIDER')",
-  ]);
-
-  if (!clicked) {
-    throw new Error("Could not click declaration VALIDER action");
-  }
+  await clickWhenBadrReady(
+    conn,
+    onLog,
+    [
+      "#secure__2003",
+      "a[id*='2003']:has-text('VALIDER')",
+      "a.ui-menuitem-link:has-text('VALIDER')",
+    ],
+    "VALIDER",
+  );
   onLog("debug", "✓ VALIDER clicked");
 
   await page.waitForTimeout(1500);
+
+  // Under load the validation request keeps BADR's overlay up for a long time.
+  // Wait for it to really finish before reading the result — otherwise we
+  // report "Validation successful" while BADR is still working and the next
+  // click (SIGNER) hits the overlay.
+  const { idle, elapsedMs } = await waitForBadrIdle(
+    conn,
+    onLog,
+    "validation",
+  );
+  if (!idle) {
+    throw new Error(
+      `${BADR_BUSY_PREFIX}: validation still processing after ${Math.round(elapsedMs / 1000)}s`,
+    );
+  }
 
   const errorMessage = await firstVisible(page, [
     ".ui-messages-error",
@@ -1300,33 +1492,47 @@ const clickSecondValidate = async (conn, onLog) => {
   onLog("debug", "✓ Validation successful");
 };
 
-const signDeclaration = async (conn, onLog) => {
+/**
+ * @param {() => void} [onConfirmed] called when a click on "Oui" is attempted — from
+ *   that moment the declaration may be signed on BADR, so the caller must not
+ *   treat a later failure as "safe to redo from scratch".
+ */
+const signDeclaration = async (conn, onLog, onConfirmed) => {
   const page = conn.page;
 
   await ensureNoBadrInternalError(conn, onLog, "sign declaration start");
 
   onLog("debug", "Clicking SIGNER menu item...");
-  const signClicked = await clickFirst(page, [
-    "#secure_2018",
-    "a[id*='2018']:has-text('SIGNER')",
-    "a.ui-menuitem-link:has-text('SIGNER')",
-  ]);
-  if (!signClicked) {
-    throw new Error("Could not click SIGNER");
-  }
+  await clickWhenBadrReady(
+    conn,
+    onLog,
+    [
+      "#secure_2018",
+      "a[id*='2018']:has-text('SIGNER')",
+      "a.ui-menuitem-link:has-text('SIGNER')",
+    ],
+    "SIGNER",
+  );
   onLog("debug", "✓ SIGNER menu clicked");
 
   await page.waitForTimeout(600);
 
   onLog("debug", "Confirming signature dialog (clicking Oui)...");
-  const yesClicked = await clickFirst(page, [
-    "#j_id_47_1\\:j_id_47_5",
-    "button.ui-confirmdialog-yes",
-    "button:has-text('Oui')",
-  ]);
-  if (!yesClicked) {
-    throw new Error("Could not confirm SIGNER dialog");
-  }
+  // The consent dialog can take a while to appear when BADR is loaded.
+  await clickWhenBadrReady(
+    conn,
+    onLog,
+    [
+      "#j_id_47_1\\:j_id_47_5",
+      "button.ui-confirmdialog-yes",
+      "button:has-text('Oui')",
+    ],
+    "SIGNER confirmation (Oui)",
+    Math.min(config.busy.waitMs, 120000),
+    // Flag as soon as a click on Oui is ATTEMPTED: even if Playwright reports
+    // an error, BADR may have received it and signed.
+    () => onConfirmed?.(),
+  );
   onLog("debug", "✓ Signature confirmed");
 
   onLog("debug", "Waiting for signing process to complete...");
@@ -2067,304 +2273,387 @@ export const runSigningJob = async ({
     // reprint recovery passes (they need a live browser) and halts the job.
     let browserClosed = false;
 
-    for (const dum of lta.dums) {
-      const pdfName = `DUM ${dum.dumNumber} LTA N°${lta.ltaRef}.pdf`;
-      const pdfPath = path.join(ltaFolder, pdfName);
-
-      const result = {
-        ltaRef: lta.ltaRef,
-        fileName: lta.fileName,
-        dumNumber: dum.dumNumber,
-        rawSerie: dum.rawSerie,
-        status: "failed",
-        reason: "",
-        outputPdf: pdfPath,
-      };
-
-      if (dum.isValid === false || !dum.serie || !dum.key) {
-        result.status = "failed";
-        result.reason = dum.invalidReason || "Invalid/missing DUM series";
-        emit(
-          "error",
-          `✗ FAILED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: ${result.reason}`,
-          { sourceCell: dum.sourceCell, rawSerie: dum.rawSerie },
-        );
-        results.push(result);
-        continue;
-      }
-
-      // Resume mode: skip DUMs that are already signed on disk.
-      if (await fs.pathExists(pdfPath)) {
-        result.status = "skipped";
-        result.reason = "Already signed (existing PDF found)";
+    // Pass 1 = every DUM. Pass 2 = DUMs that failed in pass 1 only because
+    // BADR was slow/overloaded (nothing signed), retried after a cooldown so a
+    // busy BADR (December / January peaks) doesn't leave the LTA in PROBLEM.
+    const deferredDums = [];
+    for (let pass = 1; pass <= 2; pass++) {
+      const passDums = pass === 1 ? lta.dums : [...deferredDums];
+      if (pass === 2) {
+        if (browserClosed || passDums.length === 0) break;
+        const pauseS = Math.round(config.busy.secondPassPauseMs / 1000);
         emit(
           "info",
-          `↷ SKIPPED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef} already signed`,
-          { outputPdf: pdfPath },
+          `⟳ Second pass for LTA ${lta.ltaRef}: retrying ${passDums.length} DUM(s) that failed because BADR was slow (${passDums.map((d) => d.dumNumber).join(", ")}) after a ${pauseS}s pause...`,
         );
-        results.push(result);
-        continue;
+        await new Promise((r) => setTimeout(r, config.busy.secondPassPauseMs));
+        // Drop their pass-1 "failed" results — pass 2 records the final one.
+        for (const d of passDums) {
+          const idx = results.findIndex(
+            (r) => r.ltaRef === lta.ltaRef && r.dumNumber === d.dumNumber,
+          );
+          if (idx >= 0) results.splice(idx, 1);
+        }
       }
+      for (const dum of passDums) {
+        const pdfName = `DUM ${dum.dumNumber} LTA N°${lta.ltaRef}.pdf`;
+        const pdfPath = path.join(ltaFolder, pdfName);
 
-      // CSV pre-check: DUM was signed in a previous session (CSV entry exists)
-      // but PDF is missing → reprint directly, skip the sign flow entirely.
-      const csvEntry = signedSeriesMap.get(dum.dumNumber);
-      if (csvEntry) {
-        emit(
-          "info",
-          `↷ CSV MATCH - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: already signed (${csvEntry.serie}${csvEntry.key}), reprinting directly...`,
-          { serie: csvEntry.serie, key: csvEntry.key },
-        );
-        try {
-          await conn.navigateToAccueil();
-          await reprintBySerieRef(
-            conn,
-            {
-              bureau: config.badr.bureauCode,
-              regime: config.badr.regimeCode,
-              year: config.badr.year,
-              ...csvEntry,
-            },
-            pdfPath,
-            emit,
-          );
-          result.status = "success";
-          result.reason = "Reprinted from CSV (signed in previous session)";
-          emit(
-            "info",
-            `✓ SUCCESS (reprint) - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}`,
-            { outputPdf: pdfPath },
-          );
-        } catch (reprintErr) {
+        const result = {
+          ltaRef: lta.ltaRef,
+          fileName: lta.fileName,
+          dumNumber: dum.dumNumber,
+          rawSerie: dum.rawSerie,
+          status: "failed",
+          reason: "",
+          outputPdf: pdfPath,
+        };
+
+        if (dum.isValid === false || !dum.serie || !dum.key) {
           result.status = "failed";
-          result.reason = `Reprint from CSV failed: ${reprintErr.message}`;
+          result.reason = dum.invalidReason || "Invalid/missing DUM series";
           emit(
             "error",
-            `✗ FAILED (reprint) - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: ${reprintErr.message}`,
-          );
-        }
-        results.push(result);
-        continue;
-      }
-
-      try {
-        const maxInternalErrorRetries = 3;
-        let done = false;
-
-        for (let attempt = 1; attempt <= maxInternalErrorRetries; attempt++) {
-          try {
-            emit(
-              "info",
-              `Processing DUM ${dum.dumNumber} for LTA ${lta.ltaRef}${attempt > 1 ? ` (retry ${attempt}/${maxInternalErrorRetries})` : ""}`,
-            );
-
-            emit("debug", "Navigating to BADR Accueil...");
-            await conn.navigateToAccueil();
-            emit("debug", "✓ At BADR Accueil");
-
-            await ensureNoBadrInternalError(conn, emit, "dum flow start");
-            await openModifyDeclaration(conn, emit);
-            await fillDeclarationSearch(conn, dum, emit);
-
-            const shipperCheck = await checkShipper(
-              conn,
-              shipperByFileName[lta.fileName] || "",
-              emit,
-            );
-            if (!shipperCheck.ok) {
-              throw new Error(
-                `Shipper mismatch. expected='${shipperCheck.expected}' actual='${shipperCheck.actual}'`,
-              );
-            }
-
-            const docsCheck = await checkRequiredDocuments(conn, emit);
-            if (!docsCheck.ok) {
-              throw new Error(
-                "Required annexed documents not found (transport + facture)",
-              );
-            }
-
-            const expectedLot = `${lta.ltaNumericRef}/${dum.dumNumber}`;
-            const lotCheck = await checkPreapLot(conn, expectedLot, emit);
-            if (!lotCheck.ok) {
-              throw new Error(`Preapurement lot '${expectedLot}' not found`);
-            }
-
-            await clickSecondValidate(conn, emit);
-            // ── Sign + serie-change inner retry loop ───────────────────────────
-            // BADR has a known UI bug: after signing the serie in the header
-            // does not update and the SIGNER button remains visible.  The fix
-            // is to re-click SIGNER on the same page until the serie changes
-            // (up to MAX_SIGN_ATTEMPTS total clicks).
-            const MAX_SIGN_ATTEMPTS = 3;
-            const originalRef = `${dum.serie}${dum.key}`;
-            let defRef = null;
-
-            for (let sa = 1; sa <= MAX_SIGN_ATTEMPTS; sa++) {
-              if (sa > 1) {
-                emit(
-                  "warn",
-                  `Serie unchanged — re-clicking SIGNER on same page (sign attempt ${sa}/${MAX_SIGN_ATTEMPTS})…`,
-                );
-              }
-
-              await signDeclaration(conn, emit);
-
-              // Give BADR up to 4s to refresh the header reference.
-              defRef = await extractDefinitiveRef(conn.page);
-              if (defRef && `${defRef.serie}${defRef.key}` === originalRef) {
-                await conn.page.waitForTimeout(2000);
-                const recheck = await extractDefinitiveRef(conn.page);
-                if (recheck) defRef = recheck;
-              }
-
-              const defRefStr = defRef ? `${defRef.serie}${defRef.key}` : null;
-              if (defRefStr && defRefStr !== originalRef) {
-                emit(
-                  "info",
-                  `Serie changed after signing: ${originalRef} → ${defRefStr}`,
-                );
-                break; // ✅ confirmed
-              }
-
-              if (sa < MAX_SIGN_ATTEMPTS) {
-                emit(
-                  "warn",
-                  `Serie still unchanged (${defRefStr ?? "unreadable"}) after sign attempt ${sa}/${MAX_SIGN_ATTEMPTS}`,
-                );
-              } else {
-                emit(
-                  "warn",
-                  `Serie unchanged after all ${MAX_SIGN_ATTEMPTS} sign attempts — proceeding to print`,
-                );
-              }
-            }
-
-            // ── Persist definitive reference to CSV ───────────────────────────
-            try {
-              if (defRef) {
-                const defRefStr = `${defRef.serie}${defRef.key}`;
-                await appendSignedSerieCsv(
-                  csvPath,
-                  dum.dumNumber,
-                  defRef,
-                  lta.ltaRef,
-                );
-                signedSeriesMap = await loadSignedSeriesCsv(csvPath);
-                result.definitiveRef = defRefStr;
-                emit("debug", `✓ Definitive ref recorded: ${defRefStr}`, {
-                  csvPath,
-                });
-              } else {
-                emit(
-                  "warn",
-                  "Could not extract definitive reference from header table",
-                );
-              }
-            } catch (csvErr) {
-              emit("warn", "Failed to record definitive ref in CSV", {
-                error: csvErr.message,
-              });
-            }
-
-            await printAndSave(conn, pdfPath, emit);
-
-            const finalPdfCheck = await verifyPdfSaved(pdfPath);
-            if (!finalPdfCheck.ok) {
-              throw new Error(
-                `PDF verification failed after print: ${finalPdfCheck.reason}`,
-              );
-            }
-
-            result.status = "success";
-            result.outputPdf = pdfPath;
-            emit(
-              "info",
-              `✓ SUCCESS - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}`,
-              {
-                outputPdf: pdfPath,
-              },
-            );
-            done = true;
-            break;
-          } catch (attemptError) {
-            // If the declaration is already signed, don't retry — propagate immediately.
-            if (isAlreadySignedError(attemptError)) throw attemptError;
-
-            const shouldRetry =
-              (isBadrInternalError(attemptError) ||
-                isFormNotReadyError(attemptError)) &&
-              attempt < maxInternalErrorRetries;
-
-            if (shouldRetry) {
-              const reason = isFormNotReadyError(attemptError)
-                ? "Form not ready (iframe not yet rendered)"
-                : "BADR internal error";
-              emit(
-                "warn",
-                `${reason} on DUM ${dum.dumNumber} — navigating to Accueil and retrying (attempt ${attempt}/${maxInternalErrorRetries})...`,
-                { error: attemptError.message },
-              );
-              await recoverFromBadrInternalError(conn, emit);
-              continue;
-            }
-
-            throw attemptError;
-          }
-        }
-
-        if (!done && result.status !== "success") {
-          throw new Error(
-            `DUM ${dum.dumNumber} did not complete after retries`,
-          );
-        }
-      } catch (error) {
-        result.reason = error.message;
-
-        // Browser/page gone → nothing further can succeed. Record THIS DUM as
-        // failed, leave the remaining DUMs untried (rather than instantly
-        // "failing" them all), and abort the whole job.
-        if (isBrowserClosedError(error)) {
-          result.status = "failed";
-          result.reason = `Browser was closed: ${error.message}`;
-          emit(
-            "error",
-            `✗ ABORTED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: browser/page was closed — stopping the job`,
-            { error: error.message },
+            `✗ FAILED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: ${result.reason}`,
+            { sourceCell: dum.sourceCell, rawSerie: dum.rawSerie },
           );
           results.push(result);
-          browserClosed = true;
-          break;
+          continue;
         }
 
-        if (isAlreadySignedError(error)) {
-          result.status = "already_signed";
-          result.reason = "Declaration already definitively registered on BADR";
+        // Resume mode: skip DUMs that are already signed on disk.
+        if (await fs.pathExists(pdfPath)) {
+          result.status = "skipped";
+          result.reason = "Already signed (existing PDF found)";
           emit(
-            "warn",
-            `⚑ ALREADY SIGNED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef} — will attempt recovery reprint`,
+            "info",
+            `↷ SKIPPED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef} already signed`,
             { outputPdf: pdfPath },
           );
           results.push(result);
           continue;
         }
 
-        if (isBadrInternalError(error)) {
-          result.reason =
-            "BADR internal error persisted after automatic refresh/retries";
-          await recoverFromBadrInternalError(conn, emit).catch(() => null);
+        // CSV pre-check: DUM was signed in a previous session (CSV entry exists)
+        // but PDF is missing → reprint directly, skip the sign flow entirely.
+        const csvEntry = signedSeriesMap.get(dum.dumNumber);
+        if (csvEntry) {
+          emit(
+            "info",
+            `↷ CSV MATCH - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: already signed (${csvEntry.serie}${csvEntry.key}), reprinting directly...`,
+            { serie: csvEntry.serie, key: csvEntry.key },
+          );
+          try {
+            await conn.navigateToAccueil();
+            await reprintBySerieRef(
+              conn,
+              {
+                bureau: config.badr.bureauCode,
+                regime: config.badr.regimeCode,
+                year: config.badr.year,
+                ...csvEntry,
+              },
+              pdfPath,
+              emit,
+            );
+            result.status = "success";
+            result.reason = "Reprinted from CSV (signed in previous session)";
+            emit(
+              "info",
+              `✓ SUCCESS (reprint) - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}`,
+              { outputPdf: pdfPath },
+            );
+          } catch (reprintErr) {
+            result.status = "failed";
+            result.reason = `Reprint from CSV failed: ${reprintErr.message}`;
+            emit(
+              "error",
+              `✗ FAILED (reprint) - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: ${reprintErr.message}`,
+            );
+          }
+          results.push(result);
+          continue;
         }
 
-        emit(
-          "error",
-          `✗ FAILED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: ${error.message}`,
-          {
-            error: error.message,
-          },
-        );
-      }
+        // Set as soon as a click on the signature "Oui" was attempted: from then
+        // on the declaration may be signed on BADR, so a failure must NOT be
+        // redone from scratch (it goes to the already-signed / reprint paths).
+        let signAttempted = false;
 
-      results.push(result);
+        // Variable "think time" before starting this DUM — the main thing that
+        // keeps the per-DUM cadence from being a giveaway-regular heartbeat.
+        const thoughtMs = await humanThink(conn.page);
+        if (thoughtMs > 1500) {
+          emit("debug", `(paused ${(thoughtMs / 1000).toFixed(1)}s before DUM ${dum.dumNumber})`);
+        }
+
+        try {
+          // Pass 2 (end-of-LTA retry of DUMs that failed on BADR slowness) gets
+          // fewer in-place attempts so a BADR that is really down can't hold
+          // the LTA for too long.
+          const maxInternalErrorRetries = pass === 1 ? 3 : 2;
+          let done = false;
+
+          for (let attempt = 1; attempt <= maxInternalErrorRetries; attempt++) {
+            try {
+              emit(
+                "info",
+                `Processing DUM ${dum.dumNumber} for LTA ${lta.ltaRef}${attempt > 1 ? ` (retry ${attempt}/${maxInternalErrorRetries})` : ""}`,
+              );
+
+              emit("debug", "Navigating to BADR Accueil...");
+              await conn.navigateToAccueil();
+              emit("debug", "✓ At BADR Accueil");
+
+              await ensureNoBadrInternalError(conn, emit, "dum flow start");
+              await openModifyDeclaration(conn, emit);
+              await fillDeclarationSearch(conn, dum, emit);
+
+              const shipperCheck = await checkShipper(
+                conn,
+                shipperByFileName[lta.fileName] || "",
+                emit,
+              );
+              if (!shipperCheck.ok) {
+                throw new Error(
+                  `Shipper mismatch. expected='${shipperCheck.expected}' actual='${shipperCheck.actual}'`,
+                );
+              }
+
+              const docsCheck = await checkRequiredDocuments(conn, emit);
+              if (!docsCheck.ok) {
+                throw new Error(
+                  "Required annexed documents not found (transport + facture)",
+                );
+              }
+
+              const expectedLot = `${lta.ltaNumericRef}/${dum.dumNumber}`;
+              const lotCheck = await checkPreapLot(conn, expectedLot, emit);
+              if (!lotCheck.ok) {
+                throw new Error(`Preapurement lot '${expectedLot}' not found`);
+              }
+
+              await clickSecondValidate(conn, emit);
+              // ── Sign + serie-change inner retry loop ───────────────────────────
+              // BADR has a known UI bug: after signing the serie in the header
+              // does not update and the SIGNER button remains visible.  The fix
+              // is to re-click SIGNER on the same page until the serie changes
+              // (up to MAX_SIGN_ATTEMPTS total clicks).
+              const MAX_SIGN_ATTEMPTS = 3;
+              const originalRef = `${dum.serie}${dum.key}`;
+              let defRef = null;
+
+              for (let sa = 1; sa <= MAX_SIGN_ATTEMPTS; sa++) {
+                if (sa > 1) {
+                  emit(
+                    "warn",
+                    `Serie unchanged — re-clicking SIGNER on same page (sign attempt ${sa}/${MAX_SIGN_ATTEMPTS})…`,
+                  );
+                }
+
+                await signDeclaration(conn, emit, () => {
+                  signAttempted = true;
+                });
+
+                // Give BADR up to 4s to refresh the header reference.
+                defRef = await extractDefinitiveRef(conn.page);
+                if (defRef && `${defRef.serie}${defRef.key}` === originalRef) {
+                  await conn.page.waitForTimeout(2000);
+                  const recheck = await extractDefinitiveRef(conn.page);
+                  if (recheck) defRef = recheck;
+                }
+
+                const defRefStr = defRef ? `${defRef.serie}${defRef.key}` : null;
+                if (defRefStr && defRefStr !== originalRef) {
+                  emit(
+                    "info",
+                    `Serie changed after signing: ${originalRef} → ${defRefStr}`,
+                  );
+                  break; // ✅ confirmed
+                }
+
+                if (sa < MAX_SIGN_ATTEMPTS) {
+                  emit(
+                    "warn",
+                    `Serie still unchanged (${defRefStr ?? "unreadable"}) after sign attempt ${sa}/${MAX_SIGN_ATTEMPTS}`,
+                  );
+                } else {
+                  emit(
+                    "warn",
+                    `Serie unchanged after all ${MAX_SIGN_ATTEMPTS} sign attempts — proceeding to print`,
+                  );
+                }
+              }
+
+              // ── Persist definitive reference to CSV ───────────────────────────
+              try {
+                if (defRef) {
+                  const defRefStr = `${defRef.serie}${defRef.key}`;
+                  await appendSignedSerieCsv(
+                    csvPath,
+                    dum.dumNumber,
+                    defRef,
+                    lta.ltaRef,
+                  );
+                  signedSeriesMap = await loadSignedSeriesCsv(csvPath);
+                  result.definitiveRef = defRefStr;
+                  emit("debug", `✓ Definitive ref recorded: ${defRefStr}`, {
+                    csvPath,
+                  });
+                } else {
+                  emit(
+                    "warn",
+                    "Could not extract definitive reference from header table",
+                  );
+                }
+              } catch (csvErr) {
+                emit("warn", "Failed to record definitive ref in CSV", {
+                  error: csvErr.message,
+                });
+              }
+
+              await printAndSave(conn, pdfPath, emit);
+
+              const finalPdfCheck = await verifyPdfSaved(pdfPath);
+              if (!finalPdfCheck.ok) {
+                throw new Error(
+                  `PDF verification failed after print: ${finalPdfCheck.reason}`,
+                );
+              }
+
+              result.status = "success";
+              result.outputPdf = pdfPath;
+              emit(
+                "info",
+                `✓ SUCCESS - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}`,
+                {
+                  outputPdf: pdfPath,
+                },
+              );
+              done = true;
+              break;
+            } catch (attemptError) {
+              // If the declaration is already signed, don't retry — propagate immediately.
+              if (isAlreadySignedError(attemptError)) throw attemptError;
+
+              if (isBrowserClosedError(attemptError)) throw attemptError;
+
+              // BADR slow / overloaded — only safe to redo while nothing was
+              // sent to the signature yet.
+              const slowRetry =
+                !signAttempted && isBadrSlowError(attemptError);
+
+              const shouldRetry =
+                (isBadrInternalError(attemptError) ||
+                  isFormNotReadyError(attemptError) ||
+                  slowRetry) &&
+                attempt < maxInternalErrorRetries;
+
+              if (shouldRetry) {
+                const reason = isFormNotReadyError(attemptError)
+                  ? "Form not ready (iframe not yet rendered)"
+                  : isBadrInternalError(attemptError)
+                    ? "BADR internal error"
+                    : "BADR slow / page not ready";
+                // Let an overloaded BADR breathe before hitting it again.
+                const pauseMs = slowRetry
+                  ? config.busy.retryPauseMs * attempt
+                  : 0;
+                emit(
+                  "warn",
+                  `${reason} on DUM ${dum.dumNumber} — ${pauseMs ? `pausing ${Math.round(pauseMs / 1000)}s, then ` : ""}navigating to Accueil and retrying (attempt ${attempt}/${maxInternalErrorRetries})...`,
+                  { error: String(attemptError.message).split("\n")[0] },
+                );
+                if (pauseMs) await conn.page.waitForTimeout(pauseMs);
+                try {
+                  await recoverFromBadrInternalError(conn, emit);
+                } catch (recoverErr) {
+                  if (isBrowserClosedError(recoverErr)) throw recoverErr;
+                  // Reload/Accueil itself was slow — the next attempt starts
+                  // with navigateToAccueil anyway.
+                  emit("warn", "Recovery navigation was slow — retrying anyway", {
+                    error: String(recoverErr.message).split("\n")[0],
+                  });
+                }
+                continue;
+              }
+
+              throw attemptError;
+            }
+          }
+
+          if (!done && result.status !== "success") {
+            throw new Error(
+              `DUM ${dum.dumNumber} did not complete after retries`,
+            );
+          }
+        } catch (error) {
+          result.reason = error.message;
+
+          // Browser/page gone → nothing further can succeed. Record THIS DUM as
+          // failed, leave the remaining DUMs untried (rather than instantly
+          // "failing" them all), and abort the whole job.
+          if (isBrowserClosedError(error)) {
+            result.status = "failed";
+            result.reason = `Browser was closed: ${error.message}`;
+            emit(
+              "error",
+              `✗ ABORTED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: browser/page was closed — stopping the job`,
+              { error: error.message },
+            );
+            results.push(result);
+            browserClosed = true;
+            break;
+          }
+
+          if (isAlreadySignedError(error)) {
+            result.status = "already_signed";
+            result.reason = "Declaration already definitively registered on BADR";
+            emit(
+              "warn",
+              `⚑ ALREADY SIGNED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef} — will attempt recovery reprint`,
+              { outputPdf: pdfPath },
+            );
+            results.push(result);
+            continue;
+          }
+
+          if (isBadrInternalError(error)) {
+            result.reason =
+              "BADR internal error persisted after automatic refresh/retries";
+            await recoverFromBadrInternalError(conn, emit).catch(() => null);
+          }
+
+          // BADR too slow (and nothing signed yet): don't give up on the DUM —
+          // retry it once more after the other DUMs of this LTA, when BADR has
+          // had time to recover. Recorded as failed until then, so it still
+          // counts if pass 2 can't run.
+          if (
+            pass === 1 &&
+            !signAttempted &&
+            (isBadrSlowError(error) || isBadrInternalError(error))
+          ) {
+            deferredDums.push(dum);
+            emit(
+              "warn",
+              `⟳ DEFERRED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: BADR slow — will retry after the other DUMs of this LTA`,
+              { error: String(error.message).split("\n")[0] },
+            );
+            results.push(result);
+            continue;
+          }
+
+          emit(
+            "error",
+            `✗ FAILED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: ${String(error.message).split("\n")[0]}`,
+            {
+              error: error.message,
+            },
+          );
+        }
+
+        results.push(result);
+      }
     }
 
     // ── Recovery reprint pass ──────────────────────────────────────────────

@@ -149,4 +149,32 @@ export const config = {
     minutesPerDum: toFloat(process.env.LTA_MINUTES_PER_DUM, 20 / 16),
     stallMinutes: toFloat(process.env.LTA_STALL_MINUTES, 5),
   },
+  // BADR under heavy load (December / January peaks): how long we patiently
+  // wait for its "busy" overlay to go away before a click, and the cooldowns
+  // before retrying a DUM that failed because BADR was too slow.
+  busy: {
+    // Max wait for BADR's blockUI overlay / "Traitement en cours" before a
+    // critical click (VALIDER, SIGNER, Oui) is given up for this attempt.
+    waitMs: toInt(process.env.BADR_BUSY_WAIT_MS, 300000),
+    // Pause before an in-place retry of a DUM (× attempt number).
+    retryPauseMs: toInt(process.env.BADR_BUSY_RETRY_PAUSE_MS, 15000),
+    // Pause before the end-of-LTA second pass over DUMs that failed on slowness.
+    secondPassPauseMs: toInt(process.env.BADR_SECOND_PASS_PAUSE_MS, 60000),
+  },
+  // Human-like timing. The point is NOT to hide the browser (it is a real Edge
+  // with a real profile) but to stop the WORK RHYTHM from looking mechanical:
+  // no perfectly even cadence, no instant typing, variable think-time between
+  // DUMs. Set HUMAN_TIMING=false to restore the old fixed timing.
+  human: {
+    enabled: String(process.env.HUMAN_TIMING ?? "true").toLowerCase() !== "false",
+    // Small random pause before a click / after a step (ms).
+    minActionMs: toInt(process.env.HUMAN_ACTION_MIN_MS, 350),
+    maxActionMs: toInt(process.env.HUMAN_ACTION_MAX_MS, 1400),
+    // Per-keystroke delay when typing into a field (ms).
+    typeMinMs: toInt(process.env.HUMAN_TYPE_MIN_MS, 60),
+    typeMaxMs: toInt(process.env.HUMAN_TYPE_MAX_MS, 180),
+    // "Think time" before starting each DUM (ms). The main cadence-breaker.
+    minThinkMs: toInt(process.env.HUMAN_THINK_MIN_MS, 1500),
+    maxThinkMs: toInt(process.env.HUMAN_THINK_MAX_MS, 6000),
+  },
 };
