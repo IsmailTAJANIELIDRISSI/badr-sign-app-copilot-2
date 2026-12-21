@@ -167,6 +167,10 @@ export const config = {
   // DUMs. Set HUMAN_TIMING=false to restore the old fixed timing.
   human: {
     enabled: String(process.env.HUMAN_TIMING ?? "true").toLowerCase() !== "false",
+    // CDP human layer (server/badrStealth.js): real mouse path / CDP keyboard /
+    // wheel / native file chooser + anti-remnant script on every document.
+    // false = keep the timing helpers above but use plain Playwright input.
+    stealth: String(process.env.HUMAN_STEALTH ?? "true").toLowerCase() !== "false",
     // Small random pause before a click / after a step (ms).
     minActionMs: toInt(process.env.HUMAN_ACTION_MIN_MS, 350),
     maxActionMs: toInt(process.env.HUMAN_ACTION_MAX_MS, 1400),

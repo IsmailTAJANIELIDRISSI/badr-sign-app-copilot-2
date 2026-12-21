@@ -788,3 +788,29 @@ The same catch-all also made Phase 2 always "see" a loader, so IMPRIMER was neve
 5. Inside the loop: `waitForNewPdfInDownloads` starts **before** the click (in background), `downloadPromise` races both `page` and `context` events. Whichever mechanism delivers the file first wins; if neither fires, the fallback result is awaited.
 
 **Files changed:** `server/automation.js` — new `import os from "os"`, `PRINT_DOWNLOAD_TIMEOUT_MS` constant, new `clickImprimerDirect`, new `waitForNewPdfInDownloads`, rewritten `printAndSave`.
+
+---
+
+## 2026-12-20 — BADR human layer ported from portnet Phase 1/2 automation
+
+**Goal:** Apply the same anti-detection / human-emulation layer used by the BADR declaration automation (`portnet-automation-playwright/src/badr/badrStealth.js`) to the signing app, so the whole signing flow (login, DUM search, VALIDER, SIGNER, Oui, IMPRIMER) is driven by trusted CDP input with human-like mouse/keyboard behaviour instead of raw Playwright actions. PortNet's own session/login code (`src/portnet`) was NOT touched.
+
+**New files:**
+
+- `server/badrStealth.js` — ESM port of the portnet `badrStealth.js` HumanLayer (same engine: probe init script that hides `navigator.webdriver` / `cdc_*` / `__webdriver_evaluate` on every new document, AZERTY-aware Windows keyboard map, human mouse trajectories, wheel scrolling, clipboard-free typing through real key events, file-upload chooser via trusted click). Adapted to sign-app conventions: imports `./logger.js` (pino adapter `debug/info/warn/error`), speed env fallback `BADR_STEALTH_SPEED ?? HUMAN_SPEED ?? 1`.
+  - **Fix carried from validation:** `geoFn` parent-candidate hit-test now uses a `mustReachEl` guard — the candidate is only accepted if the hit-test target is the element itself or inside it (`t2 === el || el.contains(t2)`), never a sibling overlay. Previously an overlay covering a button could be mistaken for a valid hit point and the click would time out downstream instead of being rejected cleanly.
+- `server/humanLayer.js` — glue between Playwright context and the stealth layer: `installHumanLayer(rawContext)` (also patches the probe init script into the context; returns `null` and calls `detachHumanLayer()` when disabled), `detachHumanLayer()`, `getHumanLayer()`, `humanPerform(target, cls, method, args)`, `clickHuman(locator, opts) → "human" | "native"` (falls back to `locator.click(opts)`), `fillHuman(locator, value, opts)`, `humanStats()`.
+
+**Modified files:**
+
+- `server/config.js` — new `human.stealth` flag: `HUMAN_STEALTH` env, default `true` (`String(...).toLowerCase() !== "false"`).
+- `server/human.js` — `humanType` first delegates to `humanPerform(locator, "Locator", "fill", [text])`; if the human layer handles it returns true, otherwise keeps the legacy click/fill/pressSequentially path.
+- `server/badrConnection.js` — extended Edge launch flags (`--start-maximized`, `--hide-crash-restore-bubble`, `--disable-session-crashed-bubble`, `--disable-infobars`, `--disable-notifications`, `--disable-sync`, `--disable-component-update`, `--disable-background-networking`, `--disable-background-timer-throttling`, `--disable-backgrounding-occluded-windows`, `--disable-renderer-backgrounding`, `--disable-features=msEdgeEnableNurturingFramework,msEdgeWelcomeExperience,msImplicitSignin,Translate,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling`); `connectToEdge()` installs the human layer on the CDP context (`this.human = await installHumanLayer(this.context)`); `navigateAndLogin()` uses `clickHuman` for `#connexionForm\:login` and the session link; `disconnect()` calls `detachHumanLayer()`.
+- `server/automation.js` — flow clicks routed through `clickHuman` with native fallbacks preserved: `clickFirst`, `clickWhenBadrReady`, `clickImprimer`, `clickImprimerDirect`, reprint `servicesHit` / `Valider` / `chkBox`, `checkShipper` (via `humanType`), reprint `fillNamed` (via `humanType`). Remaining native `.click()` calls are JS/force fallbacks only.
+- `.env.example` — documented `HUMAN_STEALTH=true` and `BADR_STEALTH_SPEED=1.0`.
+
+**Validation (offline harness, headless Edge with `--enable-automation`, local HTTP fixture — no BADR request):**
+
+- Harness: `C:\temp\hackerai_sign_task\validate_sign_human.mjs` — covers stealth probe on document + popup, AZERTY/human typing (Shift/AltGr), trusted mouse before key events, textarea newline via Enter, trusted click, overlay-covered button guard, wheel scroll, upload chooser, iframe input, idle micro-movements, toggle off → native fallback, toggle back on.
+- Result: **29/29 PASS** (after `geoFn` parent guard fix and `detachHumanLayer()` on disabled install).
+- Live run against BADR from this host is currently blocked: TCP connect to `badr.douane.gov.ma:40444` succeeds but TLS handshake is rejected for new connections (`SSLV3_ALERT_HANDSHAKE_FAILURE` / Schannel `SEC_E_ILLEGAL_MESSAGE`) and a fresh headless Edge navigation hangs. The already-running GUI Phase 2 session survives on its existing keep-alive connection. Not yet verified against the live site from this host.
