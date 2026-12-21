@@ -8,6 +8,7 @@
 // All of it is a no-op when config.human.enabled is false (HUMAN_TIMING=false),
 // so the old deterministic timing can be restored instantly if ever needed.
 import { config } from "./config.js";
+import { humanPerform } from "./humanLayer.js";
 
 /** Random integer in [min, max] (inclusive). */
 export const rand = (min, max) => {
@@ -53,6 +54,11 @@ export const humanType = async (locator, value) => {
     await locator.fill(text);
     return true;
   }
+  // CDP human layer first: real click to focus, Ctrl+A + Backspace, then real
+  // key events (Windows keyboard layout, human rhythm). Returns null when the
+  // layer is off or the element is not safely editable → legacy path below.
+  const human = await humanPerform(locator, "Locator", "fill", [text]);
+  if (human && human.handled) return true;
   await locator.click({ timeout: 8000 }).catch(() => {});
   await locator.fill("").catch(() => {});
   try {

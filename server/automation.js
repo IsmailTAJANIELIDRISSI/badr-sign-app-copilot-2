@@ -3,6 +3,7 @@ import os from "os";
 import fs from "fs-extra";
 import { config } from "./config.js";
 import { humanPause, humanThink, humanType } from "./human.js";
+import { clickHuman } from "./humanLayer.js";
 import { BADRConnection } from "./badrConnection.js";
 import {
   sendLtaReadyEmail,
@@ -407,7 +408,9 @@ const clickFirst = async (page, selectors) => {
   const hit = await firstVisible(page, selectors);
   if (!hit) return false;
   await humanPause(page); // brief hesitation before clicking, like a person
-  await hit.loc.click();
+  // Real mouse path + press/release via CDP (badrStealth.js); native click if
+  // the layer cannot act (HUMAN_STEALTH=false, covered/disabled…).
+  await clickHuman(hit.loc);
   return true;
 };
 
@@ -589,7 +592,7 @@ const clickWhenBadrReady = async (
       await humanPause(page);
       onClickAttempt?.();
       try {
-        await hit.loc.click({ timeout: 15000 });
+        await clickHuman(hit.loc, { timeout: 15000 });
         return true;
       } catch (e) {
         if (isBrowserClosedError(e)) throw e;
@@ -647,7 +650,7 @@ const clickImprimer = async (page) => {
   }
 
   try {
-    await hit.loc.click({
+    await clickHuman(hit.loc, {
       timeout: Math.min(config.timeout, 120000),
     });
     return true;
@@ -1145,8 +1148,7 @@ const checkShipper = async (conn, expectedShipper, onLog) => {
     return { ok: false, actual, expected: expectedShipper, disabled: true };
   }
 
-  await hit.loc.fill("");
-  await hit.loc.fill(effectiveExpected);
+  await humanType(hit.loc, effectiveExpected);
   await conn.page.waitForTimeout(300);
 
   const after = await hit.loc.inputValue().catch(() => "");
@@ -1573,7 +1575,7 @@ const clickImprimerDirect = async (page) => {
   const hit = await firstVisible(page, IMPRIMER_CLICK_SELECTORS, 4000);
   if (hit) {
     try {
-      await hit.loc.click({ timeout: 8000 });
+      await clickHuman(hit.loc, { timeout: 8000 });
       return true;
     } catch {
       // fall through to JS click
@@ -1838,7 +1840,13 @@ const reprintBySerieRef = async (
   );
   if (!servicesHit)
     throw new Error("Reprint: could not find Services menu item");
-  await servicesHit.loc.click({ force: true });
+  // Human click when the layer can reach the link; force click as before when
+  // it cannot (covered / not hit-testable).
+  try {
+    await clickHuman(servicesHit.loc, { timeout: 8000 });
+  } catch {
+    await servicesHit.loc.click({ force: true });
+  }
   await page.waitForTimeout(1000);
 
   onLog("debug", "Reprint: clicking Rechercher par référence...");
@@ -1935,8 +1943,7 @@ const reprintBySerieRef = async (
     const loc = searchCtx.locator(`input[name="${name}"]`).first();
     const visible = await loc.isVisible({ timeout: 2000 }).catch(() => false);
     if (!visible) return false;
-    await loc.fill("");
-    await loc.fill(String(value));
+    await humanType(loc, value);
     return true;
   };
 
@@ -1975,7 +1982,11 @@ const reprintBySerieRef = async (
       if (!isChecked) {
         // Click the visible .ui-chkbox-box wrapper (PrimeFaces hides the real input)
         const chkBox = searchCtx.locator(".ui-chkbox-box").first();
-        await chkBox.click({ force: true });
+        try {
+          await clickHuman(chkBox, { timeout: 5000 });
+        } catch {
+          await chkBox.click({ force: true });
+        }
         await page.waitForTimeout(300);
       }
       onLog("debug", "Reprint: ✓ Déclaration enregistrée checked");
@@ -1994,10 +2005,12 @@ const reprintBySerieRef = async (
 
   onLog("debug", "Reprint: clicking Valider...");
   const clicked =
-    (await searchCtx
-      .locator('button[id$=":btnConfirmer"], button:has-text("Valider")')
-      .first()
-      .click()
+    (await clickHuman(
+      searchCtx
+        .locator('button[id$=":btnConfirmer"], button:has-text("Valider")')
+        .first(),
+      { timeout: 15000 },
+    )
       .then(() => true)
       .catch(() => false)) ||
     (await clickFirst(page, [
@@ -2961,4 +2974,16 @@ export const runSigningJob = async ({
   }
 
   return results;
+};
+
+// Step functions exported for the live validate-only test harness
+// (C:/temp/hackerai_sign_task/sign_live_validate_test.mjs) — lets a run stop
+// after VALIDER without touching SIGNER/IMPRIMER.
+export {
+  openModifyDeclaration,
+  fillDeclarationSearch,
+  checkShipper,
+  checkRequiredDocuments,
+  checkPreapLot,
+  clickSecondValidate,
 };
