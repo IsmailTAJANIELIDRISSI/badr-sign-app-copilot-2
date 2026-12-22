@@ -58,8 +58,14 @@ const toList = (value, fallback = []) => {
 // The production list to paste into .env is in .env.example.
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Test mode (machine without the BADR SIGNER button): every DUM is modified,
+// checked and VALIDATED for real, then left unsigned. No print, no signed CSV,
+// no READY/PROBLEM folder, no email / WhatsApp. Off unless SKIP_SIGN=true.
+const skipSign = toBool(process.env.SKIP_SIGN, false);
+
 export const config = {
   workspaceRoot,
+  skipSign,
   port: toInt(process.env.PORT, 3001),
   timeout: toInt(process.env.TIMEOUT, 120000),
   headless: String(process.env.HEADLESS ?? "false").toLowerCase() === "true",
@@ -89,7 +95,7 @@ export const config = {
   email: {
     // Off unless the machine's .env opts in with EMAIL_ENABLED=true.
     // Toggle email per machine from .env — never by editing this file.
-    enabled: toBool(process.env.EMAIL_ENABLED, false),
+    enabled: !skipSign && toBool(process.env.EMAIL_ENABLED, false),
     host: process.env.EMAIL_HOST || "smtp.gmail.com",
     port: toInt(process.env.EMAIL_PORT, 587),
     // 465 = implicit TLS (secure), 587 = STARTTLS (secure=false).
@@ -134,7 +140,7 @@ export const config = {
     "Nouhaila ELALLALI <nouhaila.elallali@medafrica-log.com>",
   ]),
   whatsapp: {
-    enabled: toBool(process.env.WHATSAPP_ENABLED, false),
+    enabled: !skipSign && toBool(process.env.WHATSAPP_ENABLED, false),
     provider: process.env.WHATSAPP_PROVIDER || "callmebot",
     // International format, no "+" and no leading 0 (0688711066 -> 212688711066).
     phone: process.env.WHATSAPP_PHONE || "212688711066",

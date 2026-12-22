@@ -13,6 +13,7 @@ import {
   setCurrentLta,
   clearCurrentLta,
   resetFailureNotifications,
+  captureScreenshot,
 } from "./notifications.js";
 
 const REQUIRED_DOC_HINTS = ["TRANSPORT", "FACTURE"];
@@ -2239,7 +2240,13 @@ export const runSigningJob = async ({
     );
     const readyExists = await fs.pathExists(readyLtaFolder);
     const problemExists = await fs.pathExists(problemLtaFolder);
-    const ltaFolder = problemExists
+    const testLtaFolder = path.join(
+      config.directories.signedLtas,
+      `LTA N° ${lta.ltaRef} TEST SANS SIGNATURE`,
+    );
+    const ltaFolder = config.skipSign
+      ? testLtaFolder
+      : problemExists
       ? problemLtaFolder
       : readyExists
         ? readyLtaFolder
@@ -2303,7 +2310,12 @@ export const runSigningJob = async ({
       const pendingCount = pendingFlags.filter(Boolean).length;
 
       clearChrono(lta.ltaRef);
-      if (pendingCount === 0) {
+      if (config.skipSign) {
+        emit(
+          "warn",
+          "🧪 SKIP_SIGN mode: DUMs are validated on BADR but NOT signed or printed",
+        );
+      } else if (pendingCount === 0) {
         emit(
           "info",
           `⏱️ Chrono skipped for LTA ${lta.ltaRef}: nothing left to sign (${dumCount} DUM already done)`,
@@ -2536,6 +2548,23 @@ export const runSigningJob = async ({
               }
 
               await clickSecondValidate(conn, emit);
+
+              if (config.skipSign) {
+                const shot = await captureScreenshot(
+                  `validated-${lta.ltaRef}-dum-${dum.dumNumber}`,
+                  emit,
+                );
+                result.status = "success";
+                result.outputPdf = "";
+                result.reason = "Validated — signature skipped (test mode)";
+                emit(
+                  "info",
+                  `✓ VALIDATED (not signed) - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}`,
+                  { screenshot: shot?.path },
+                );
+                done = true;
+                break;
+              }
               // ── Sign + serie-change inner retry loop ───────────────────────────
               // BADR has a known UI bug: after signing the serie in the header
               // does not update and the SIGNER button remains visible.  The fix
@@ -2758,6 +2787,20 @@ export const runSigningJob = async ({
 
         results.push(result);
       }
+    }
+
+    if (config.skipSign) {
+      const mine = results.filter((r) => r.ltaRef === lta.ltaRef);
+      const list = (status) =>
+        mine.filter((r) => r.status === status).map((r) => r.dumNumber);
+      emit(
+        "info",
+        `🧪 Completed LTA ${lta.ltaRef} without signature: validated=${list("success").length}/${lta.dums.length}, ` +
+          `failed=[${list("failed").join(", ")}], already_signed=[${list("already_signed").join(", ")}]`,
+      );
+      clearCurrentLta();
+      if (browserClosed) break;
+      continue;
     }
 
     // ── Recovery reprint pass ──────────────────────────────────────────────
