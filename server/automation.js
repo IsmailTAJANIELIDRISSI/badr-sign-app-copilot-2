@@ -398,10 +398,21 @@ const recoverFromBadrInternalError = async (conn, onLog) => {
     .catch(() => null);
   await page.waitForTimeout(800);
 
+  // A plain refresh of hab_index with a live session lands straight back on
+  // Accueil ("it goes home automatically") — no extra navigation needed, which
+  // would only add another F5-screened page load. The DUM retry that follows
+  // does its own navigateToAccueil anyway.
+  const stateAfterReload = await conn.loginPageState().catch(() => "unknown");
+  if (stateAfterReload === "home") {
+    onLog("info", "✓ Refresh landed back on BADR Accueil");
+    return true;
+  }
+
   onLog("warn", "Returning to BADR Accueil after internal error...");
   await conn.navigateToAccueil();
   await page.waitForTimeout(600);
   onLog("info", "✓ Recovery complete - back to BADR Accueil");
+  return true;
 };
 
 const clickFirst = async (page, selectors) => {
@@ -523,21 +534,37 @@ const waitForBadrIdle = async (
   onLog,
   stage,
   timeoutMs = config.busy.waitMs,
+  opts = {},
 ) => {
   const page = conn.page;
   const start = Date.now();
   let clearPolls = 0;
   let lastNotice = 0;
+  // `stuckMs`: give up early when the overlay never clears (default: wait up to
+  // timeoutMs). `f5Since`: epoch ms from which an F5 « Request Rejected »
+  // response counts as "the call we are waiting on was refused" (default: when
+  // the wait began).
+  const stuckMs = opts.stuckMs || 0;
+  const f5Since = opts.f5Since || start;
   while (Date.now() - start < timeoutMs) {
     await ensureNoBadrInternalError(conn, onLog, `${stage} (busy wait)`);
+    // F5 refused the AJAX call we are waiting on → the PrimeFaces callback will
+    // never fire, so the blockUI overlay will never clear: stop waiting at once
+    // (the caller refreshes the page — back to Accueil — and retries).
+    if (typeof conn.f5RejectedSince === "function" && conn.f5RejectedSince(f5Since)) {
+      return { idle: false, f5: true, elapsedMs: Date.now() - start };
+    }
     if (await isBadrBusyNow(page)) {
       clearPolls = 0;
       const elapsed = Date.now() - start;
+      if (stuckMs && elapsed >= stuckMs) {
+        return { idle: false, stuck: true, elapsedMs: elapsed };
+      }
       if (elapsed >= 3000 && elapsed - lastNotice >= 30000) {
         lastNotice = elapsed;
         onLog(
           "debug",
-          `⏳ BADR busy (${stage}) — waiting ${Math.round(elapsed / 1000)}s / max ${Math.round(timeoutMs / 1000)}s...`,
+          `⏳ BADR busy (${stage}) — waiting ${Math.round(elapsed / 1000)}s / max ${Math.round((stuckMs || timeoutMs) / 1000)}s...`,
         );
       }
     } else {
@@ -1185,6 +1212,11 @@ const checkRequiredDocuments = async (conn, onLog) => {
     "check required documents start",
   );
 
+  // Baseline for the F5 response watcher: a refusal after this point means the
+  // tab-switch AJAX was rejected (the table will stay empty) → stop polling
+  // and let the DUM loop refresh (back to Accueil) and retry.
+  const f5Since = Date.now();
+
   onLog("debug", "Navigating to Documents tab...");
   await waitForBadrIdle(conn, onLog, "before Documents tab", 120000);
   await clickFirst(page, [
@@ -1211,6 +1243,20 @@ const checkRequiredDocuments = async (conn, onLog) => {
       onLog,
       `documents table read attempt ${attempt}`,
     );
+
+    // F5 refused the tab-switch AJAX (changerSectionTagId / mainTab): the
+    // PrimeFaces callback never ran, so the table will stay empty — stop
+    // polling and let the DUM loop refresh (back to Accueil) and retry.
+    if (
+      typeof conn.f5RejectedSince === "function" &&
+      conn.f5RejectedSince(f5Since)
+    ) {
+      onLog(
+        "warn",
+        "⚠ F5 rejected the Documents tab request — stopping the read (will refresh and retry)",
+      );
+      break;
+    }
 
     const strictBody = await textInTable(
       page,
@@ -1278,6 +1324,9 @@ const checkPreapLot = async (conn, expectedLot, onLog) => {
 
   await ensureNoBadrInternalError(conn, onLog, "preapurement start");
 
+  // Baseline for the F5 response watcher (same logic as checkRequiredDocuments).
+  const f5Since = Date.now();
+
   onLog("debug", "Navigating to Preapurement DS tab...");
   await waitForBadrIdle(conn, onLog, "before Preapurement tab", 120000);
   await clickFirst(page, [
@@ -1334,6 +1383,18 @@ const checkPreapLot = async (conn, expectedLot, onLog) => {
       onLog,
       `preapurement table read attempt ${attempt}`,
     );
+
+    // F5 refused the tab-switch AJAX → the table will stay empty: stop polling.
+    if (
+      typeof conn.f5RejectedSince === "function" &&
+      conn.f5RejectedSince(f5Since)
+    ) {
+      onLog(
+        "warn",
+        "⚠ F5 rejected the Preapurement tab request — stopping the read (will refresh and retry)",
+      );
+      break;
+    }
 
     const body = await textInTable(page, "#mainTab\\:form3\\:table_preap_data");
     const fallbackBody =
@@ -1446,6 +1507,11 @@ const clickSecondValidate = async (conn, onLog) => {
 
   await ensureNoBadrInternalError(conn, onLog, "second validate start");
 
+  // Baseline for the F5 response watcher: a « Request Rejected » answer to
+  // THIS VALIDER call (at any time after this point) means the PrimeFaces
+  // callback will never fire and the "Traitement en cours" overlay will stay.
+  const f5Since = Date.now();
+
   onLog("debug", "Clicking VALIDER button...");
   await clickWhenBadrReady(
     conn,
@@ -1465,14 +1531,26 @@ const clickSecondValidate = async (conn, onLog) => {
   // Wait for it to really finish before reading the result — otherwise we
   // report "Validation successful" while BADR is still working and the next
   // click (SIGNER) hits the overlay.
-  const { idle, elapsedMs } = await waitForBadrIdle(
+  // F5 refusal / stuck overlay: don't wait the whole 5-minute busy timeout —
+  // give up as soon as F5 refused the call, or after validationStuckMs, so the
+  // DUM loop refreshes the page (it lands back on Accueil) and retries.
+  const { idle, elapsedMs, f5, stuck } = await waitForBadrIdle(
     conn,
     onLog,
     "validation",
+    config.busy.waitMs,
+    { stuckMs: config.busy.validationStuckMs, f5Since },
   );
   if (!idle) {
+    const secs = Math.round(elapsedMs / 1000);
+    onLog(
+      "warn",
+      f5
+        ? `⚠ F5 rejected the VALIDER request (support ID ${conn.lastF5XhrInfo?.supportId || conn.lastSupportId || "?"}) — refreshing the page (back to Accueil) and retrying...`
+        : `⚠ 'Traitement en cours' stuck for ${secs}s${stuck ? "" : " (timeout)"} — refreshing the page (back to Accueil) and retrying...`,
+    );
     throw new Error(
-      `${BADR_BUSY_PREFIX}: validation still processing after ${Math.round(elapsedMs / 1000)}s`,
+      `${BADR_BUSY_PREFIX}: validation ${f5 ? "refused by F5" : "stuck"} after ${secs}s — refresh + retry`,
     );
   }
 
@@ -2392,6 +2470,9 @@ export const runSigningJob = async ({
         // on the declaration may be signed on BADR, so a failure must NOT be
         // redone from scratch (it goes to the already-signed / reprint paths).
         let signAttempted = false;
+        // Set when the recovery refresh already landed back on Accueil: the
+        // retry goes straight to the DUM flow instead of re-navigating.
+        let skipAccueilNav = false;
 
         // Variable "think time" before starting this DUM — the main thing that
         // keeps the per-DUM cadence from being a giveaway-regular heartbeat.
@@ -2414,9 +2495,17 @@ export const runSigningJob = async ({
                 `Processing DUM ${dum.dumNumber} for LTA ${lta.ltaRef}${attempt > 1 ? ` (retry ${attempt}/${maxInternalErrorRetries})` : ""}`,
               );
 
-              emit("debug", "Navigating to BADR Accueil...");
-              await conn.navigateToAccueil();
-              emit("debug", "✓ At BADR Accueil");
+              if (skipAccueilNav) {
+                // The refresh at the end of the previous attempt already landed
+                // back on Accueil — retry directly, without another full page
+                // load (one more F5-screened request).
+                skipAccueilNav = false;
+                emit("debug", "✓ On BADR Accueil after refresh — continuing retry");
+              } else {
+                emit("debug", "Navigating to BADR Accueil...");
+                await conn.navigateToAccueil();
+                emit("debug", "✓ At BADR Accueil");
+              }
 
               await ensureNoBadrInternalError(conn, emit, "dum flow start");
               await openModifyDeclaration(conn, emit);
@@ -2578,8 +2667,9 @@ export const runSigningJob = async ({
                   { error: String(attemptError.message).split("\n")[0] },
                 );
                 if (pauseMs) await conn.page.waitForTimeout(pauseMs);
+                let recoveredAtAccueil = false;
                 try {
-                  await recoverFromBadrInternalError(conn, emit);
+                  recoveredAtAccueil = await recoverFromBadrInternalError(conn, emit);
                 } catch (recoverErr) {
                   if (isBrowserClosedError(recoverErr)) throw recoverErr;
                   // Reload/Accueil itself was slow — the next attempt starts
@@ -2588,6 +2678,7 @@ export const runSigningJob = async ({
                     error: String(recoverErr.message).split("\n")[0],
                   });
                 }
+                if (recoveredAtAccueil) skipAccueilNav = true;
                 continue;
               }
 

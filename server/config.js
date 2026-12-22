@@ -156,6 +156,13 @@ export const config = {
     // Max wait for BADR's blockUI overlay / "Traitement en cours" before a
     // critical click (VALIDER, SIGNER, Oui) is given up for this attempt.
     waitMs: toInt(process.env.BADR_BUSY_WAIT_MS, 300000),
+    // After a VALIDER click, if the "Traitement en cours" overlay is still up
+    // after this long, treat it as stuck (typically F5 refused the AJAX call,
+    // so the PrimeFaces callback never fires and the overlay never clears):
+    // refresh the page (it lands back on Accueil) and retry the DUM instead of
+    // waiting the whole waitMs. An F5 rejection on the wire is caught at once
+    // by the response watcher in badrConnection.js, without waiting this long.
+    validationStuckMs: toInt(process.env.BADR_VALIDATION_STUCK_MS, 90000),
     // Pause before an in-place retry of a DUM (× attempt number).
     retryPauseMs: toInt(process.env.BADR_BUSY_RETRY_PAUSE_MS, 15000),
     // Pause before the end-of-LTA second pass over DUMs that failed on slowness.

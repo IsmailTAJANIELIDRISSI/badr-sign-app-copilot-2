@@ -23,6 +23,13 @@ export class BADRConnection {
     this.edgeProcess = null;
     this.human = null; // HumanLayer (server/badrStealth.js) when active
     this.lastSupportId = "";
+    // Last time F5 answered an XHR/document with its « Request Rejected » page
+    // (epoch ms) + details. A refused PrimeFaces AJAX call (VALIDER, tab
+    // switch…) leaves the "Traitement en cours" blockUI overlay up forever —
+    // waitForBadrIdle() watches this timestamp to refresh + retry instead of
+    // waiting the whole 5-minute busy timeout.
+    this.lastF5XhrAt = 0;
+    this.lastF5XhrInfo = null;
   }
 
   /**
@@ -172,6 +179,61 @@ export class BADRConnection {
     const pages = this.context.pages();
     this.page = pages.length ? pages[0] : await this.context.newPage();
     this.page.setDefaultTimeout(config.timeout);
+    this.watchF5Responses(this.page);
+  }
+
+  /**
+   * Watch the wire for F5 « Request Rejected » answers to XHR/fetch/document
+   * requests. When F5 refuses a PrimeFaces AJAX call, the response is a 200 with
+   * the ~250-byte rejection page: the PrimeFaces callback never runs, so BADR's
+   * "Traitement en cours" overlay stays up forever. Recording when it happened
+   * lets waitForBadrIdle() stop waiting, refresh (back to Accueil) and retry.
+   */
+  watchF5Responses(page) {
+    page.on("response", async (res) => {
+      try {
+        const req = res.request();
+        const type = req.resourceType();
+        if (type !== "xhr" && type !== "fetch" && type !== "document") return;
+        const url = res.url();
+        if (!/badr\.douane\.gov\.ma/i.test(url)) return;
+        const headers = res.headers();
+        const len = Number(headers["content-length"] || 0);
+        if (len > 30000) return; // real pages ~250 KB, rejections ~250 B
+        const ct = String(headers["content-type"] || "").toLowerCase();
+        if (ct && !ct.includes("html") && !ct.includes("text")) return;
+        const text = await res.text().catch(() => "");
+        if (!text || text.length > 3000) return;
+        if (!/request rejected|requested url was rejected/i.test(text)) return;
+        const m = text.match(/support\s*id\s*(?:is)?\s*:?\s*<?(\d{5,})/i);
+        let source = "";
+        try {
+          const pd = String(req.postData() || "");
+          const mm = pd.match(/javax\.faces\.source=([^&]+)/);
+          if (mm) source = decodeURIComponent(mm[1]).slice(0, 80);
+        } catch {
+          /* postData unavailable for this request type */
+        }
+        this.lastF5XhrAt = Date.now();
+        this.lastF5XhrInfo = {
+          at: this.lastF5XhrAt,
+          url: url.replace(/^https?:\/\/[^/]+/, ""),
+          source,
+          supportId: m ? m[1] : "",
+        };
+        logger.warn(
+          { ...this.lastF5XhrInfo },
+          "F5 'Request Rejected' on an XHR/document response",
+        );
+      } catch {
+        /* a watcher error must never affect the page */
+      }
+    });
+  }
+
+  /** True when F5 refused an XHR/document response at/after `sinceMs`. */
+  f5RejectedSince(sinceMs) {
+    return this.lastF5XhrAt >= sinceMs;
   }
 
   async fillAndVerify(selector, value) {
@@ -230,11 +292,17 @@ export class BADRConnection {
       logger.info(
         "BADR 'session active' prompt — clicking to disconnect the old session...",
       );
+      // Bounded click: if the link is already detached (a previous click's AJAX
+      // landed), a plain Playwright click would wait the full 120 s default
+      // timeout here and crash the whole login.
       await clickHuman(
         this.page.locator("#connexionForm\\:sessionConnexionId"),
-      );
-      await this.page.waitForTimeout(1200);
-      outcome = await this.waitLoginOutcome(8000);
+        { timeout: 15000 },
+      ).catch(() => {});
+      // The prompt stays in the DOM until the PrimeFaces AJAX answer arrives.
+      // waitLoginOutcome() would read "session" on its very first poll and we'd
+      // click a detached link — wait for the prompt to actually go away instead.
+      outcome = await this.waitSessionPromptCleared(8000);
       if (outcome === "session") {
         // The prompt link is a multi-line <a href="#" onclick="PrimeFaces.ab(...)">:
         // the mouse click can land between the text lines and do nothing (observed
@@ -249,7 +317,7 @@ export class BADRConnection {
             if (a) a.click();
           })
           .catch(() => {});
-        outcome = await this.waitLoginOutcome(20000);
+        outcome = await this.waitSessionPromptCleared(20000);
       }
     }
 
@@ -282,6 +350,22 @@ export class BADRConnection {
     await clickHuman(this.page.locator("#connexionForm\\:login"));
     logger.info("Connexion clicked — waiting for BADR login outcome...");
     return this.waitLoginOutcome(45000);
+  }
+
+  /**
+   * After dismissing the 'session active' prompt: wait until the prompt is gone
+   * and report the new state (home / login), or "session" if it never clears.
+   * Transient "unknown" states during the AJAX navigation are ignored.
+   */
+  async waitSessionPromptCleared(timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await this.page.waitForTimeout(500).catch(() => {});
+      if (await this.isF5Rejected()) return "rejected";
+      const state = await this.loginPageState();
+      if (state === "home" || state === "login") return state;
+    }
+    return "session";
   }
 
   /** Poll the page until home / session prompt / login error / F5 rejection. */
