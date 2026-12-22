@@ -90,11 +90,13 @@ export class BADRConnection {
     try {
       await this.connectToEdge();
       await this.navigateAndLogin();
+      this.freshLogin = true;
       return;
     } catch {
       await this.startFreshEdge();
       await this.connectToEdge();
       await this.navigateAndLogin();
+      this.freshLogin = true;
     }
   }
 
@@ -103,6 +105,16 @@ export class BADRConnection {
     const pathParts = parsed.pathname.split("/").filter(Boolean);
     const contextRoot = pathParts.length ? `/${pathParts[0]}` : "";
     const accueilUrl = `${parsed.origin}${contextRoot}/views/hab/hab_index.xhtml`;
+    // Right after login BADR already shows Accueil: loading it again is a visible
+    // refresh and one more request for nothing. Only the first call after
+    // connect() can skip; later calls reload to start from a clean page.
+    const freshLogin = this.freshLogin;
+    this.freshLogin = false;
+    if (freshLogin && this.page.url().startsWith(accueilUrl)) {
+      await this.page.waitForLoadState("networkidle").catch(() => {});
+      await this.page.waitForTimeout(1200);
+      return;
+    }
     await this.page.goto(accueilUrl, { waitUntil: "networkidle" });
     await this.page.waitForTimeout(1200);
   }
