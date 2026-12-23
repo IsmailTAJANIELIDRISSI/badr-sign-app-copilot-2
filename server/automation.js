@@ -2313,7 +2313,7 @@ export const runSigningJob = async ({
       if (config.skipSign) {
         emit(
           "warn",
-          "🧪 SKIP_SIGN mode: DUMs are validated on BADR but NOT signed or printed",
+          "🧪 SKIP_SIGN mode: DUMs are validated on BADR and printed, but NOT signed",
         );
       } else if (pendingCount === 0) {
         emit(
@@ -2427,10 +2427,13 @@ export const runSigningJob = async ({
         // Resume mode: skip DUMs that are already signed on disk.
         if (await fs.pathExists(pdfPath)) {
           result.status = "skipped";
-          result.reason = "Already signed (existing PDF found)";
+          const doneAs = config.skipSign
+            ? "validated and printed (not signed)"
+            : "signed";
+          result.reason = `Already ${doneAs} (existing PDF found)`;
           emit(
             "info",
-            `↷ SKIPPED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef} already signed`,
+            `↷ SKIPPED - DUM ${dum.dumNumber} LTA N°${lta.ltaRef} already ${doneAs}`,
             { outputPdf: pdfPath },
           );
           results.push(result);
@@ -2554,13 +2557,20 @@ export const runSigningJob = async ({
                   `validated-${lta.ltaRef}-dum-${dum.dumNumber}`,
                   emit,
                 );
+                await printAndSave(conn, pdfPath, emit);
+                const unsignedPdfCheck = await verifyPdfSaved(pdfPath);
+                if (!unsignedPdfCheck.ok) {
+                  throw new Error(
+                    `PDF verification failed after print: ${unsignedPdfCheck.reason}`,
+                  );
+                }
                 result.status = "success";
-                result.outputPdf = "";
-                result.reason = "Validated — signature skipped (test mode)";
+                result.outputPdf = pdfPath;
+                result.reason = "Validated and printed — not signed (test mode)";
                 emit(
                   "info",
-                  `✓ VALIDATED (not signed) - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}`,
-                  { screenshot: shot?.path },
+                  `✓ VALIDATED + PRINTED (not signed) - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}`,
+                  { outputPdf: pdfPath, screenshot: shot?.path },
                 );
                 done = true;
                 break;

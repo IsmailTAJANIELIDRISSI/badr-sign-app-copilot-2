@@ -59,8 +59,9 @@ const toList = (value, fallback = []) => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // Test mode (machine without the BADR SIGNER button): every DUM is modified,
-// checked and VALIDATED for real, then left unsigned. No print, no signed CSV,
-// no READY/PROBLEM folder, no email / WhatsApp. Off unless SKIP_SIGN=true.
+// checked, VALIDATED for real and printed, but left unsigned. PDFs go to the
+// "... TEST SANS SIGNATURE" folder. No signed CSV, no READY/PROBLEM folder,
+// no email / WhatsApp. Off unless SKIP_SIGN=true.
 const skipSign = toBool(process.env.SKIP_SIGN, false);
 
 export const config = {
