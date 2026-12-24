@@ -814,3 +814,16 @@ The same catch-all also made Phase 2 always "see" a loader, so IMPRIMER was neve
 - Harness: `C:\temp\hackerai_sign_task\validate_sign_human.mjs` — covers stealth probe on document + popup, AZERTY/human typing (Shift/AltGr), trusted mouse before key events, textarea newline via Enter, trusted click, overlay-covered button guard, wheel scroll, upload chooser, iframe input, idle micro-movements, toggle off → native fallback, toggle back on.
 - Result: **29/29 PASS** (after `geoFn` parent guard fix and `detachHumanLayer()` on disabled install).
 - Live run against BADR from this host is currently blocked: TCP connect to `badr.douane.gov.ma:40444` succeeds but TLS handshake is rejected for new connections (`SSLV3_ALERT_HANDSHAKE_FAILURE` / Schannel `SEC_E_ILLEGAL_MESSAGE`) and a fresh headless Edge navigation hangs. The already-running GUI Phase 2 session survives on its existing keep-alive connection. Not yet verified against the live site from this host.
+
+## 2026-12-24 — Anti-detection hardening (navigator.webdriver mask, typing rhythm, click jitter, typo option)
+
+**Goal:** make the Playwright-driven Edge as close as possible to a normal human Edge (same criteria as the Python `human_stealth` layer).
+
+- `server/badrStealth.js` — `badrStealthScript`: when `navigator.webdriver` is `true` (Edge launched with `--remote-debugging-port`, confirmed native `true` by the audit), the replacement getter is now masked so `Function.prototype.toString` still returns `[native code]` (`Navigator.prototype.__lookupGetter__('webdriver')` hides the patch); extra Playwright globals scrubbed (`__pwInitScripts`, `__playwright_target__`, `__playwright_binding__`, `__pw_script_functions`).
+- `_defaultKeyDelay` now matches Python `_type_delay`: lognormal median 72 ms + 12 % burst + 8 % hesitation + punctuation extra (clamp 18–900 ms).
+- Typo option (`HUMAN_TYPOS=true`, default off like Python `HS_TYPOS`): 1.2 % wrong letter + Backspace before the right one; never in password fields.
+- Click point: `_jitteredCandidate` adds a small gaussian offset from the exact element centre (bounded ±7/±5 px, hit-tested in-frame + top-level, centre fallback) — the audit showed every click landing on the exact centre.
+- `server/config.js`: `human.typos` (env `HUMAN_TYPOS`). `server/humanLayer.js`: passes `typos` to `stealth.install`.
+- New `badrFingerprintAuditFn` (exported) + `C:\temp\hackerai_sign_task\audit_fingerprint_edge.mjs`: starts the app's real Edge (separate port 9231/profile, local page only) and reports the fingerprint.
+
+**Validation:** audit 14/14 (webdriver false + getter native, plugins 5, languages fr/fr-FR/en…, chrome present, WebGL Intel Iris Xe ANGLE D3D11, timezone Africa/Casablanca, screen 1920×1080, no cdc_/playwright leftovers, trusted clicks at varying points [272,220] [283,221] [281,227]); human-layer fixture suite still **29/29**.

@@ -64,7 +64,8 @@ function badrStealthScript() {
       'domAutomation', 'domAutomationController', '__lastWatirAlert', '__lastWatirConfirm',
       '__lastWatirPrompt', '_WEBDRIVER_ELEM_CACHE', '__webdriverFuncgeb', '__playwright__binding__',
       '__pw_manual', '__PW_inspect', '__nightmare', '_phantom', 'callPhantom', '__stopAllTimers',
-      '__chrome_asyncScriptInfo'];
+      '__chrome_asyncScriptInfo', '__pwInitScripts', '__playwright_target__', '__playwright_binding__',
+      '__pw_script_functions', '__pw_manual_binding'];
     for (var i = 0; i < junk.length; i++) { try { delete window[junk[i]]; } catch (e) {} }
     function scrub(obj) {
       try {
@@ -81,9 +82,21 @@ function badrStealthScript() {
     try {
       var d = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
       if (d && d.get && d.get.call(navigator) === true) {
+        var fakeGet = function get() { return false; };
+        try { Object.defineProperty(fakeGet, 'name', { value: 'get webdriver', configurable: true }); } catch (e2) {}
         Object.defineProperty(Navigator.prototype, 'webdriver', {
-          get: function () { return false; }, configurable: true
+          get: fakeGet, enumerable: d.enumerable, configurable: true
         });
+        // Function.prototype.toString must still report "[native code]" for the
+        // getter we replaced — otherwise a page detects the patch with
+        // /\[native code\]/.test(Navigator.prototype.__lookupGetter__('webdriver')).
+        var nativeStr = Function.prototype.toString;
+        var fakeToString = function toString() {
+          if (this === fakeGet) return 'function get webdriver() { [native code] }';
+          if (this === fakeToString) return 'function toString() { [native code] }';
+          return nativeStr.apply(this, arguments);
+        };
+        Function.prototype.toString = fakeToString;
       }
     } catch (e) {}
     try {
@@ -98,6 +111,54 @@ function badrStealthScript() {
 }
 
 const STEALTH_SOURCE = "(" + badrStealthScript.toString() + ")();";
+
+// ── Fingerprint audit (read-only) ───────────────────────────────────────────
+// Evaluated in a page to prove the browser looks like a normal, real Edge:
+// navigator.webdriver false, real plugins/languages, window.chrome present,
+// real WebGL renderer, host timezone, screen == window (maximized), and no
+// cdc_* / playwright leftovers. Used by the local fixture audit only.
+function badrFingerprintAuditFn() {
+  var out = {};
+  try {
+    out.webdriver = navigator.webdriver;
+    out.ua = navigator.userAgent;
+    out.platform = navigator.platform;
+    out.languages = Array.prototype.slice.call(navigator.languages || []);
+    out.language = navigator.language;
+    out.plugins = navigator.plugins ? navigator.plugins.length : -1;
+    out.mimeTypes = navigator.mimeTypes ? navigator.mimeTypes.length : -1;
+    out.hardwareConcurrency = navigator.hardwareConcurrency;
+    out.deviceMemory = navigator.deviceMemory === undefined ? null : navigator.deviceMemory;
+    out.chrome = typeof window.chrome === "object" && window.chrome !== null;
+    out.chromeKeys = window.chrome ? Object.keys(window.chrome).slice(0, 12) : [];
+    out.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    out.screen = [screen.width, screen.height];
+    out.avail = [screen.availWidth, screen.availHeight];
+    out.inner = [window.innerWidth, window.innerHeight];
+    out.outer = [window.outerWidth, window.outerHeight];
+    out.dpr = window.devicePixelRatio;
+    out.visibility = document.visibilityState;
+    out.hasFocus = typeof document.hasFocus === "function" ? document.hasFocus() : null;
+    out.webglVendor = null;
+    out.webglRenderer = null;
+    try {
+      var c = document.createElement("canvas");
+      var gl = c.getContext("webgl") || c.getContext("experimental-webgl");
+      var ext = gl && gl.getExtension("WEBGL_debug_renderer_info");
+      if (ext) {
+        out.webglVendor = gl.getParameter(ext.UNMASKED_VENDOR_WEBGL);
+        out.webglRenderer = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+      }
+    } catch (e) {}
+    out.leftovers = Object.keys(window).filter(function (k) {
+      return /^\$?cdc_|^__pw|playwright/i.test(k);
+    });
+    out.webdriverGetterStr = String(Navigator.prototype.__lookupGetter__("webdriver") || "");
+  } catch (e) {
+    out.error = String(e);
+  }
+  return out;
+}
 
 // ── Geometry / hit-test JS (port of human_stealth.py _GEO_JS) ────────────────
 // Runs on the element in its own frame; walks window.frameElement up to the
@@ -422,6 +483,8 @@ class HumanLayer {
     this.speed = clamp(Number.isFinite(rawSpeed) && rawSpeed > 0 ? rawSpeed : 1, 0.4, 2.5);
     this.random = typeof opts.random === "function" ? opts.random : Math.random;
     this._sleep = typeof opts.sleep === "function" ? opts.sleep : realSleep;
+    // Occasional typo + Backspace while typing (Python human_stealth HS_TYPOS default OFF).
+    this.typos = opts.typos === true;
     this._sessions = new WeakMap();
     this._vp = new WeakMap();
     this._pos = new WeakMap();
@@ -862,18 +925,25 @@ class HumanLayer {
   }
 
   _defaultKeyDelay(ch) {
+    // Python human_stealth._type_delay: lognormal base (median ~72 ms), 12 %
+    // burst, 8 % hesitation, extra on punctuation, clamped 18–900 ms.
     let base = Math.exp(this._gauss() * 0.4) * 72;
+    if (this.random() < 0.12) base *= this._rnd(0.28, 0.52); // burst
+    if (this.random() < 0.08) base *= this._rnd(1.5, 2.6); // hesitation
     if (/[\s.,;:!?@\-_/\\]/.test(ch)) base += this._rnd(20, 90);
     base *= Math.max(0.6, this.speed);
     return clamp(base, 18, 900);
   }
 
   /** Type text key by key. delayFn(ch) comes from badrPacing.keyDelay when set. */
-  async typeText(page, text, delayFn = null) {
+  async typeText(page, text, delayFn = null, opts = null) {
     const s = String(text);
+    const chars = Array.from(s);
+    const typos = !!(opts && opts.typos);
     this._typing = true;
     try {
-      for (const ch of s) {
+      for (let i = 0; i < chars.length; i++) {
+        const ch = chars[i];
         if (ch === "\n" || ch === "\r") {
           if (this._held.Shift) await this.releaseMod(page, "Shift");
           await this.tapNamed(page, "Enter");
@@ -885,6 +955,20 @@ class HumanLayer {
           await this.tapNamed(page, "Tab");
           await this._sleep(delayFn ? delayFn(" ") : this._defaultKeyDelay(" "));
           continue;
+        }
+        // Typo path (Python _type_text_loop): a wrong letter then Backspace,
+        // then the right one — never on the last character of the text.
+        if (typos && /[a-z]/i.test(ch) && i + 1 < chars.length && this.random() < 0.012) {
+          if (!this._layout) this._layout = getKeyLayout();
+          const az = !!(this._layout && this._layout.azerty);
+          const pool = az ? "azertyuiopqsdfghjklmwxcvbn" : "qwertyuiopasdfghjklzxcvbnm";
+          let wrong = pool[Math.floor(this.random() * pool.length)];
+          if (wrong === ch.toLowerCase()) wrong = wrong === "a" ? "e" : "a";
+          if (ch !== ch.toLowerCase()) wrong = wrong.toUpperCase();
+          await this.typeChar(page, wrong);
+          await this._sleep(delayFn ? delayFn(wrong) : this._defaultKeyDelay(wrong));
+          await this.tapNamed(page, "Backspace");
+          await this._sleep(delayFn ? delayFn(wrong) : this._defaultKeyDelay(wrong));
         }
         await this.typeChar(page, ch);
         if (this.random() < 0.045) await this._sleep(this._rnd(350, 1100));
@@ -950,7 +1034,7 @@ class HumanLayer {
     return true;
   }
 
-  async _chooseCandidate(page, g, vp, prefer, position) {
+  async _chooseCandidate(page, g, vp, prefer, position, el = null) {
     if (position && typeof position === "object" && Number.isFinite(position.x) && Number.isFinite(position.y)) {
       const tx = g.tx - g.w / 2 + position.x;
       const ty = g.ty - g.h / 2 + position.y;
@@ -972,9 +1056,43 @@ class HumanLayer {
       if (!(c.tx >= 1 && c.tx <= vp.w - 1 && c.ty >= 1 && c.ty <= vp.h - 1)) continue;
       if (!(c.w >= 2 && c.h >= 2)) continue;
       if (!(await this._topPointOk(page, c.tx, c.ty, g))) continue;
-      return c;
+      // Human offset from the exact centre when the offset point is still on
+      // the element (hit-tested in its frame and at top level); else centre.
+      const j = await this._jitteredCandidate(page, el, g, c, vp);
+      return j || c;
     }
     return null;
+  }
+
+  /**
+   * Small gaussian offset from the candidate's centre (a hand never lands on the
+   * exact middle). Bounded to a fraction of the element, verified with an
+   * in-frame elementFromPoint + the top-level frame check. null → keep centre.
+   */
+  async _jitteredCandidate(page, el, g, c, vp) {
+    try {
+      if (!el || typeof el.evaluate !== "function") return null;
+      const rx = Math.min(7, Math.max(1.5, c.w * 0.09));
+      const ry = Math.min(5, Math.max(1.2, c.h * 0.11));
+      const dx = clamp(this._gauss() * rx * 0.55, -rx, rx);
+      const dy = clamp(this._gauss() * ry * 0.55, -ry, ry);
+      if (Math.abs(dx) < 0.6 && Math.abs(dy) < 0.6) return null;
+      const lx = c.lx + dx;
+      const ly = c.ly + dy;
+      if (lx < 1 || ly < 1 || lx > g.vw - 1 || ly > g.vh - 1) return null;
+      const tx = c.tx + dx;
+      const ty = c.ty + dy;
+      if (tx < 1 || ty < 1 || tx > vp.w - 1 || ty > vp.h - 1) return null;
+      const inside = await el.evaluate((e, p) => {
+        const t = document.elementFromPoint(p[0], p[1]);
+        return !!(t && (t === e || e.contains(t) || t.contains(e)));
+      }, [lx, ly]);
+      if (!inside) return null;
+      if (!(await this._topPointOk(page, tx, ty, g))) return null;
+      return Object.assign({}, c, { lx, ly, tx, ty });
+    } catch {
+      return null;
+    }
   }
 
   _pointInRect(x, y, fr) {
@@ -1052,12 +1170,12 @@ class HumanLayer {
     if (g.disabled || g.tag === "OPTION" || g.file) return false;
     if (!(g.w >= 2 && g.h >= 2 && g.styleOk)) return false;
     const vp = await this.viewportFor(page);
-    let cand = await this._chooseCandidate(page, g, vp, null, position);
+    let cand = await this._chooseCandidate(page, g, vp, null, position, el);
     if (!cand) {
       if (!(await this._scrollIntoView(page, el))) return false;
       g = await this._geom(el);
       if (!g || !g.ok || g.disabled || !(g.w >= 2 && g.h >= 2 && g.styleOk)) return false;
-      cand = await this._chooseCandidate(page, g, vp, null, position);
+      cand = await this._chooseCandidate(page, g, vp, null, position, el);
       if (!cand) return false;
     }
     for (const m of modifiers) await this.pressMod(page, m);
@@ -1111,7 +1229,9 @@ class HumanLayer {
     }
     if (text) {
       await this._sleep(this._rnd(25, 80));
-      await this.typeText(page, text, this._keyDelayFn());
+      // Never typos in a password field (a wrong keystroke could be committed).
+      const allowTypos = this.typos && g.type !== "password";
+      await this.typeText(page, text, this._keyDelayFn(), { typos: allowTypos });
     }
     const got = await this._valueOf(el);
     if (got !== text) {
@@ -1398,6 +1518,7 @@ export {
   getKeyLayout,
   loadWindowsKeyboardMap,
   badrStealthScript,
+  badrFingerprintAuditFn,
   STEALTH_SOURCE,
   _internals,
 };
@@ -1408,6 +1529,7 @@ export default {
   getKeyLayout,
   loadWindowsKeyboardMap,
   badrStealthScript,
+  badrFingerprintAuditFn,
   STEALTH_SOURCE,
   _internals,
 };

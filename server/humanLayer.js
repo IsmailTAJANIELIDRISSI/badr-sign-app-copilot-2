@@ -53,7 +53,11 @@ export async function installHumanLayer(rawContext) {
     return null;
   }
   try {
-    layer = await stealth.install(rawContext, { log, enabled: true });
+    layer = await stealth.install(rawContext, {
+      log,
+      enabled: true,
+      typos: config.human.typos === true,
+    });
     if (!layer || !layer.enabled) {
       layer = null;
       return null;
