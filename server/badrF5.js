@@ -18,6 +18,7 @@
 
 import fs from "fs-extra";
 import path from "path";
+import { clickHuman } from "./humanLayer.js";
 
 export const F5_REJECT_MAX_HTML = 60000;
 export const F5_CHALLENGE_MAX_HTML = 30000;
@@ -678,7 +679,9 @@ export async function clickAccueilButton(page, opts = {}) {
       const btn = f.locator("#quitter, a:has-text('Accueil')").first();
       if (await btn.isVisible().catch(() => false)) {
         try {
-          await btn.click({ timeout: 2500 });
+          // clickHuman: real mouse path + rate pacing + CSV row (same as every
+          // other click); falls back to a native click if the layer cannot act.
+          await clickHuman(btn, { timeout: 2500 });
           return true;
         } catch {
           return false;

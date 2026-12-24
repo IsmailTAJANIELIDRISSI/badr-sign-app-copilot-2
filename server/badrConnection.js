@@ -370,8 +370,9 @@ export class BADRConnection {
         { check, got: current.length, expected: want.length },
         "Field value wrong after typing — clearing and retyping",
       );
-      await field.fill("");
-      await field.fill(want);
+      // Retype through the human layer (real keys) instead of an instant
+      // fill — an instant value swap on a password field looks like a paste.
+      await humanType(field, want);
     }
     const finalValue = await field.inputValue();
     if (finalValue !== want) {
