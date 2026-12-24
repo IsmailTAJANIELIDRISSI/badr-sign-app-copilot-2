@@ -8,6 +8,7 @@ import { logger } from "./logger.js";
 import { parseLtaExcel } from "./excelParser.js";
 import { createJob, pushJobLog, state } from "./state.js";
 import { runSigningJob } from "./automation.js";
+import { acquireRunLock } from "./runLock.js";
 import { sendWhatsApp, notifyLtaFailure } from "./notifications.js";
 import {
   fetchXlsxFromGmail,
@@ -23,6 +24,9 @@ await fs.ensureDir(config.directories.signedLtas);
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "4mb" }));
+
+// Single active job (report gap 2): a second POST /api/jobs/run is refused.
+let activeJobId = null;
 
 const allowedExcel = new Set([".xlsx", ".xls", ".xlsm"]);
 
@@ -140,9 +144,36 @@ app.get("/api/lta-files", async (_req, res) => {
 });
 
 app.post("/api/jobs/run", async (req, res) => {
+  // One bot at a time (report gap 2): a second job while one runs, or while
+  // the Python bot holds the shared lock file, is refused with 409.
+  if (activeJobId) {
+    res.status(409).json({
+      error: "Un job est déjà en cours — un seul bot BADR à la fois.",
+      activeJobId,
+    });
+    return;
+  }
+  const runLock = await acquireRunLock();
+  if (!runLock) {
+    res.status(409).json({
+      error:
+        "Un autre bot BADR tourne déjà sur ce PC (verrou badr_bot.lock) — un seul à la fois.",
+    });
+    return;
+  }
+
   const { shipperByFileName = {}, fileNames = [] } = req.body || {};
 
-  const parsed = state.ltaFiles.length ? state.ltaFiles : await scanDumFiles();
+  // The only await between acquiring the lock and starting the job: if it
+  // throws, release the lock instead of holding it until process exit.
+  let parsed;
+  try {
+    parsed = state.ltaFiles.length ? state.ltaFiles : await scanDumFiles();
+  } catch (e) {
+    runLock.release();
+    res.status(500).json({ error: `Lecture du dossier dums impossible: ${e.message}` });
+    return;
+  }
   // Preserve the user-supplied fileNames order (priority order).
   const filtered = fileNames.length
     ? fileNames
@@ -151,6 +182,7 @@ app.post("/api/jobs/run", async (req, res) => {
     : parsed;
 
   const jobId = uuidv4();
+  activeJobId = jobId;
   const job = createJob(jobId);
   job.progress.total = filtered.reduce(
     (sum, item) => sum + item.dums.length,
@@ -203,6 +235,13 @@ app.post("/api/jobs/run", async (req, res) => {
         reason: `Signing process stopped with an error: ${error.message}`,
         onLog: jobLog,
       }).catch(() => {});
+    } finally {
+      if (activeJobId === jobId) activeJobId = null;
+      try {
+        runLock.release();
+      } catch {
+        /* ignore */
+      }
     }
   })();
 });

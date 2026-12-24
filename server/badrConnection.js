@@ -1,4 +1,5 @@
 import fs from "fs-extra";
+import http from "http";
 import { spawn, spawnSync } from "child_process";
 import { chromium } from "playwright";
 import { config } from "./config.js";
@@ -20,6 +21,7 @@ import {
   solveChallengeByReload,
 } from "./badrF5.js";
 import { acceptBadrDialogs } from "./tabNav.js";
+import { dumpF5Evidence } from "./actionLog.js";
 
 export class BADRConnection {
   constructor() {
@@ -289,6 +291,8 @@ export class BADRConnection {
             ? "F5 'Please enable JavaScript' challenge page served to an XHR (BlockUI will stay up)"
             : "F5 'Request Rejected' on an XHR/document response",
         );
+        // Archive the last XHRs to logs/badr_f5_evidence_*.json (Python _f5_evidence).
+        dumpF5Evidence(page, info).catch(() => {});
         const fuse = config.f5?.fuseRefusals ?? 8;
         if (this.f5RefusalsSinceProgress >= fuse && !this.f5FuseAt) {
           this.f5FuseAt = info.at;
@@ -348,14 +352,32 @@ export class BADRConnection {
     await clearBlockState().catch(() => {});
   }
 
+  /**
+   * Fill a field and VERIFY the value; on mismatch retype and re-check up to 3
+   * times (Python parity: Edge autofill once doubled the password → 16 chars
+   * for 8 expected). Still wrong → throw: the caller never clicks with a wrong
+   * value (report gap 4).
+   */
   async fillAndVerify(selector, value) {
     const field = this.page.locator(selector);
     await field.waitFor({ state: "visible", timeout: config.timeout });
-    await humanType(field, value); // type key-by-key (instant fill when disabled)
-    const current = await field.inputValue();
-    if (current !== String(value)) {
+    const want = String(value);
+    await humanType(field, want); // type key-by-key (instant fill when disabled)
+    for (let check = 1; check <= 3; check++) {
+      const current = await field.inputValue();
+      if (current === want) return;
+      logger.warn(
+        { check, got: current.length, expected: want.length },
+        "Field value wrong after typing — clearing and retyping",
+      );
       await field.fill("");
-      await field.fill(String(value));
+      await field.fill(want);
+    }
+    const finalValue = await field.inputValue();
+    if (finalValue !== want) {
+      throw new Error(
+        `Champ ${selector} toujours incorrect après 3 corrections (longueur ${finalValue.length} vs attendu ${want.length}) — action annulée`,
+      );
     }
   }
 
@@ -564,9 +586,52 @@ export class BADRConnection {
     return state;
   }
 
+  /** True when an Edge DevTools endpoint answers on the debugging port. */
+  async edgePortAnswers(timeoutMs = 1500) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ok) => {
+        if (!done) {
+          done = true;
+          resolve(ok);
+        }
+      };
+      try {
+        const req = http.get(
+          {
+            host: "127.0.0.1",
+            port: config.badr.debuggingPort,
+            path: "/json/version",
+            timeout: timeoutMs,
+          },
+          (res) => {
+            res.resume();
+            finish(res.statusCode === 200);
+          },
+        );
+        req.on("timeout", () => {
+          req.destroy();
+          finish(false);
+        });
+        req.on("error", () => finish(false));
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
   async connect() {
     if (this.page && !this.page.isClosed()) {
       return;
+    }
+
+    // Clean start, like the Python app (close old Edge → start a new one →
+    // connect): when nothing answers on the debugging port, start Edge FIRST.
+    // The old flow tried to connect first, failed with ECONNREFUSED and burned
+    // the single "restart once" retry on every normal start (report gap 1).
+    if (!(await this.edgePortAnswers())) {
+      logger.info("No Edge on the debugging port — starting Edge first");
+      await this.startFreshEdge();
     }
 
     try {

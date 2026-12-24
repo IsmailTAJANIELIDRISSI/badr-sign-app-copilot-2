@@ -200,7 +200,22 @@ const startApiServer = () => {
   });
 };
 
+// Single instance: a second launch focuses the existing window instead of
+// starting a second API server / signing run (report gap 2 — one bot at a time).
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
+
 app.on("ready", async () => {
+  if (!gotSingleInstanceLock) return;
   await gitPull();
   await startApiServer();
   createWindow();
