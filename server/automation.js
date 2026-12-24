@@ -6,6 +6,21 @@ import { humanPause, humanThink, humanType } from "./human.js";
 import { clickHuman } from "./humanLayer.js";
 import { BADRConnection } from "./badrConnection.js";
 import {
+  acceptBadrDialogs,
+  framesBusy,
+  switchDeclarationTab,
+  tabPanelVisible,
+  hasBlankDedFrame,
+} from "./tabNav.js";
+import {
+  BadrF5Error,
+  isF5Error,
+  recoverHome,
+  screenInfo,
+  assertNotBlocked,
+  writeBlockState,
+} from "./badrF5.js";
+import {
   sendLtaReadyEmail,
   sendWhatsApp,
   notifyLtaFailure,
@@ -175,17 +190,24 @@ const isShipperEquivalent = (expected, actual) => {
 
 const contextsFor = (page) => [page, ...page.frames()];
 
+// NOTE: locator.isVisible({ timeout }) does NOT wait (Playwright ignores the
+// option and returns at once). Poll until `timeout` so an element that is
+// still rendering right after a reload / Accueil click is not missed.
 const firstVisible = async (page, selectors, timeout = 1500) => {
   const contexts = contextsFor(page);
-  for (const selector of selectors) {
-    for (const ctx of contexts) {
-      const loc = ctx.locator(selector).first();
-      if (await loc.isVisible({ timeout }).catch(() => false)) {
-        return { ctx, loc, selector };
+  const deadline = Date.now() + Math.max(0, timeout);
+  for (;;) {
+    for (const selector of selectors) {
+      for (const ctx of contexts) {
+        const loc = ctx.locator(selector).first();
+        if (await loc.isVisible().catch(() => false)) {
+          return { ctx, loc, selector };
+        }
       }
     }
+    if (Date.now() >= deadline) return null;
+    await page.waitForTimeout(150).catch(() => {});
   }
-  return null;
 };
 
 const firstPresent = async (page, selectors) => {
@@ -310,6 +332,8 @@ const isBadrSlowError = (error) => {
     /intercepts pointer events/i.test(msg) ||
     /net::ERR_|Navigation failed|frame was detached/i.test(msg) ||
     /Could not open DEDOUANEMENT menu|Could not open 'Modifier une déclaration'/.test(msg) ||
+    // tabNav.switchDeclarationTab: tab link never activated its panel (×3)
+    /(Documents|Preapurement|Entête) tab not activated after \d+ attempts/.test(msg) ||
     /Could not click SIGNER|Could not confirm SIGNER dialog|Could not click declaration VALIDER action/.test(msg) ||
     /Required annexed documents not found|Preapurement lot '.*' not found/.test(msg) ||
     // Shipper field read back empty = page not rendered yet, not a mismatch.
@@ -415,8 +439,42 @@ const recoverFromBadrInternalError = async (conn, onLog) => {
   return true;
 };
 
-const clickFirst = async (page, selectors) => {
-  const hit = await firstVisible(page, selectors);
+/**
+ * F5 recovery (Python _recover_home_after_f5_rejection): back to Accueil via
+ * the app's Accueil button or ONE full reload (the TSPD script runs as a
+ * document), then the caller resumes from the checkpoint — the DUM retry
+ * re-opens « Modifier une déclaration » and re-enters the same série.
+ */
+const recoverHomeAfterF5 = async (conn, onLog) => {
+  const page = conn.page;
+  if (!page || page.isClosed()) return false;
+  onLog("warn", "F5 recovery: returning to Accueil (Accueil button → one reload)...");
+  let ok = false;
+  try {
+    ok = await recoverHome(page);
+  } catch {
+    ok = false;
+  }
+  if (ok) {
+    const si = await screenInfo(page).catch(() => null);
+    onLog(
+      "info",
+      `✓ F5 recovery — back on BADR Accueil (${si ? `shell=${si.shell}, content clear=${si.onAccueil}` : "menu visible"})`,
+    );
+    return true;
+  }
+  // Reload did not restore the menu (sticky rejection or session lost): go
+  // through navigateToAccueil, which applies the 1-reconnect-per-run budget.
+  onLog(
+    "warn",
+    "F5 recovery: reload did not restore Accueil — login flow (reconnect budget applies)",
+  );
+  await conn.navigateToAccueil();
+  return (await conn.loginPageState()) === "home";
+};
+
+const clickFirst = async (page, selectors, timeout = 1500) => {
+  const hit = await firstVisible(page, selectors, timeout);
   if (!hit) return false;
   await humanPause(page); // brief hesitation before clicking, like a person
   // Real mouse path + press/release via CDP (badrStealth.js); native click if
@@ -443,11 +501,20 @@ const textInTable = async (page, tableSelector) => {
 };
 
 const openEnteteTab = async (page) => {
-  await clickFirst(page, [
-    "a[href='#mainTab:tab0']",
-    "li[role='tab'] a:has-text('Entête')",
-    "li[role='tab'] a:has-text('Entete')",
-  ]).catch(() => false);
+  // Python-style switch (accept confirm → wait idle → click → VERIFY the panel
+  // is displayed → retry). Fall back to a plain click on the old selectors only
+  // when the mainTab:tab0 panel is not part of the screen (e.g. search popup).
+  const ok = await switchDeclarationTab(page, "tab0", "Entête", {
+    maxAttempts: 2,
+    activateTimeout: 5000,
+  }).catch(() => false);
+  if (!ok) {
+    await clickFirst(page, [
+      "a[href='#mainTab:tab0']",
+      "li[role='tab'] a:has-text('Entête')",
+      "li[role='tab'] a:has-text('Entete')",
+    ]).catch(() => false);
+  }
   await page.waitForTimeout(350);
 };
 
@@ -494,26 +561,18 @@ const BADR_BUSY_SPINNER_SELECTORS = [
   "div.ui-blockui-content img[src*='ajax-loading']",
 ];
 
-/** One-shot probe: is BADR's blocking overlay or busy spinner up right now? */
+/**
+ * One-shot probe: is BADR busy right now — in ANY frame?
+ *
+ * The declaration's veil/spinner lives INSIDE the ded_gestion.xhtml iframe, so
+ * the old main-document-only check said "idle" while the iframe still showed
+ * « Traitement en cours » (doc §2.4). Now: tabNav.framesBusy (overlay in all
+ * frames + jQuery.active + PrimeFaces.ajax.Queue.xhrs + our __badrInFlight XHR
+ * hook) so waitForBadrIdle also waits for the AJAX the click itself started
+ * (doc §2.7 — reading the table before BADR answered gave empty tables).
+ */
 const isBadrBusyNow = async (page) => {
-  const overlay = await page
-    .evaluate(() => {
-      const candidates = document.querySelectorAll(
-        "#j_id_9_blocker, .ui-widget-overlay.ui-blockui, .ui-blockui.ui-widget-overlay",
-      );
-      for (const el of candidates) {
-        const st = window.getComputedStyle(el);
-        if (st.display === "none" || st.visibility === "hidden") continue;
-        if (st.pointerEvents === "none") continue;
-        if (Number(st.opacity) === 0) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width < 4 || r.height < 4) continue;
-        return true;
-      }
-      return false;
-    })
-    .catch(() => false);
-  if (overlay) return true;
+  if (await framesBusy(page)) return true;
   return !!(await firstVisible(page, BADR_BUSY_SPINNER_SELECTORS, 80));
 };
 
@@ -548,11 +607,24 @@ const waitForBadrIdle = async (
   const f5Since = opts.f5Since || start;
   while (Date.now() - start < timeoutMs) {
     await ensureNoBadrInternalError(conn, onLog, `${stage} (busy wait)`);
-    // F5 refused the AJAX call we are waiting on → the PrimeFaces callback will
-    // never fire, so the blockUI overlay will never clear: stop waiting at once
-    // (the caller refreshes the page — back to Accueil — and retries).
-    if (typeof conn.f5RejectedSince === "function" && conn.f5RejectedSince(f5Since)) {
-      return { idle: false, f5: true, elapsedMs: Date.now() - start };
+    // Fuse tripped (too many F5 refusals without progress): stop waiting now.
+    if (typeof conn.f5FuseTripped === "function" && conn.f5FuseTripped()) {
+      return { idle: false, f5: true, fuse: true, elapsedMs: Date.now() - start };
+    }
+    // F5 refused the AJAX call we are waiting on — either the tiny « Request
+    // Rejected » page OR the « Please enable JavaScript » challenge page served
+    // as the HTTP 200 answer. The PrimeFaces callback will never fire, so the
+    // blockUI overlay will never clear: stop waiting at once (the caller reloads
+    // — back to Accueil — and retries).
+    if (typeof conn.f5Since === "function" && conn.f5Since(f5Since)) {
+      return {
+        idle: false,
+        f5: true,
+        challenge:
+          typeof conn.f5ChallengeSince === "function" &&
+          conn.f5ChallengeSince(f5Since),
+        elapsedMs: Date.now() - start,
+      };
     }
     if (await isBadrBusyNow(page)) {
       clearPolls = 0;
@@ -863,34 +935,52 @@ const waitForSigningReady = async (conn, onLog) => {
   return false;
 };
 
+const MODIFY_DECL_SELECTORS = [
+  "a#_2008",
+  "a[title*='cf2008']",
+  "a.ui-menuitem-link:has-text('Modifier une déclaration')",
+  "span.ui-menuitem-text:has-text('Modifier une déclaration')",
+];
+
 const openModifyDeclaration = async (conn, onLog) => {
   const page = conn.page;
 
   await ensureNoBadrInternalError(conn, onLog, "open modify declaration");
 
-  onLog("debug", "Opening DEDOUANEMENT menu...");
-  const openedMenu =
-    (await clickFirst(page, [
-      "h3.ui-panelmenu-header:has-text('DEDOUANEMENT')",
-      "h3:has-text('DEDOUANEMENT')",
-      ".ui-panelmenu-header a:has-text('DEDOUANEMENT')",
-    ])) ||
-    (await clickFirst(page, [
-      "h3.ui-panelmenu-header:has-text('MISE EN DOUANE')",
-    ]));
+  // Per the F5 rules the page is NOT reloaded between DUMs anymore (no
+  // goto(hab_index) while logged in), so the DEDOUANEMENT submenu may still be
+  // EXPANDED from the previous DUM: clicking its header would COLLAPSE it and
+  // 'Modifier une déclaration' would vanish. Only click the header when the
+  // item is not visible yet.
+  const alreadyOpen = await firstVisible(page, MODIFY_DECL_SELECTORS, 800);
+  if (alreadyOpen) {
+    onLog("debug", "DEDOUANEMENT menu already expanded — skipping the header click");
+  } else {
+    onLog("debug", "Opening DEDOUANEMENT menu...");
+    const openedMenu =
+      (await clickFirst(
+        page,
+        [
+          "h3.ui-panelmenu-header:has-text('DEDOUANEMENT')",
+          "h3:has-text('DEDOUANEMENT')",
+          ".ui-panelmenu-header a:has-text('DEDOUANEMENT')",
+        ],
+        4000,
+      )) ||
+      (await clickFirst(
+        page,
+        ["h3.ui-panelmenu-header:has-text('MISE EN DOUANE')"],
+        2000,
+      ));
 
-  if (!openedMenu) {
-    throw new Error("Could not open DEDOUANEMENT menu");
+    if (!openedMenu) {
+      throw new Error("Could not open DEDOUANEMENT menu");
+    }
+    onLog("debug", "✓ DEDOUANEMENT menu expanded");
   }
-  onLog("debug", "✓ DEDOUANEMENT menu expanded");
 
   onLog("debug", "Clicking 'Modifier une déclaration'...");
-  const clicked = await clickFirst(page, [
-    "a#_2008",
-    "a[title*='cf2008']",
-    "a.ui-menuitem-link:has-text('Modifier une déclaration')",
-    "span.ui-menuitem-text:has-text('Modifier une déclaration')",
-  ]);
+  const clicked = await clickFirst(page, MODIFY_DECL_SELECTORS);
 
   if (!clicked) {
     throw new Error("Could not open 'Modifier une déclaration'");
@@ -1030,6 +1120,16 @@ const fillDeclarationSearch = async (conn, dum, onLog) => {
   if (!declarationLoaded) {
     while (Date.now() - loadStart < maxWaitMs) {
       await ensureNoBadrInternalError(conn, onLog, "declaration load phase 3");
+      // F5 refused the declaration load request (tiny Request Rejected page OR a
+      // « Please enable JavaScript » challenge served to the AJAX POST): the
+      // form will never render — stop waiting now instead of 120 s.
+      if (typeof conn.f5Since === "function" && conn.f5Since(loadStart)) {
+        onLog(
+          "warn",
+          "⚠ F5 refused the declaration load request — stopping the wait (will reload and retry)",
+        );
+        break;
+      }
       const hit = await firstPresent(page, DECLARATION_LOADED_SELECTORS);
       if (hit) {
         declarationLoaded = true;
@@ -1219,13 +1319,26 @@ const checkRequiredDocuments = async (conn, onLog) => {
 
   onLog("debug", "Navigating to Documents tab...");
   await waitForBadrIdle(conn, onLog, "before Documents tab", 120000);
-  await clickFirst(page, [
-    "a[href='#mainTab:tab7']",
-    "li[role='tab'] a:has-text('Documents')",
-  ]);
-  await page.waitForTimeout(1000);
+  // Python switch_to_declaration_tab(): accepts BADR's confirm() dialogs, waits
+  // for the AJAX/veil to be idle, clicks the tab link, then VERIFIES the panel
+  // #mainTab:tab7 is really displayed (retry ×3). The old one-shot
+  // clickFirst()+waitForBadrIdle trusted the click and could read the previous
+  // tab's table (doc §2.2/§2.3).
+  const docsTabOk = await switchDeclarationTab(page, "tab7", "Documents");
+  if (!docsTabOk) {
+    if (typeof conn.f5Since === "function" && conn.f5Since(f5Since)) {
+      throw new BadrF5Error(
+        `F5 refused the Documents tab request (support ID ${conn.f5LastInfo?.supportId || conn.lastSupportId || "?"})`,
+        {
+          kind: conn.f5ChallengeSince?.(f5Since) ? "challenge" : "rejected",
+          supportId: conn.f5LastInfo?.supportId || conn.lastSupportId || "",
+        },
+      );
+    }
+    throw new Error("Documents tab not activated after 3 attempts");
+  }
   await waitForBadrIdle(conn, onLog, "Documents tab load", 120000);
-  onLog("debug", "✓ Documents tab opened");
+  onLog("debug", "✓ Documents tab opened (panel verified)");
 
   onLog("debug", "Checking for required documents (TRANSPORT + FACTURE)...");
   let body = "";
@@ -1244,18 +1357,24 @@ const checkRequiredDocuments = async (conn, onLog) => {
       `documents table read attempt ${attempt}`,
     );
 
-    // F5 refused the tab-switch AJAX (changerSectionTagId / mainTab): the
-    // PrimeFaces callback never ran, so the table will stay empty — stop
-    // polling and let the DUM loop refresh (back to Accueil) and retry.
-    if (
-      typeof conn.f5RejectedSince === "function" &&
-      conn.f5RejectedSince(f5Since)
-    ) {
+    // F5 refused the tab-switch AJAX (changerSectionTagId / mainTab) — tiny
+    // « Request Rejected » page or « Please enable JavaScript » challenge page:
+    // the PrimeFaces callback never ran, so the table will stay empty — stop
+    // polling and let the DUM loop reload (back to Accueil) and retry.
+    if (typeof conn.f5Since === "function" && conn.f5Since(f5Since)) {
       onLog(
         "warn",
-        "⚠ F5 rejected the Documents tab request — stopping the read (will refresh and retry)",
+        "⚠ F5 refused the Documents tab request (Request Rejected or JS challenge) — stopping the read (will reload and retry)",
       );
-      break;
+      // Stop here: reading the table now would wait the 120 s default timeout
+      // on a page whose PrimeFaces callback never ran.
+      throw new BadrF5Error(
+        `F5 refused the Documents tab request (support ID ${conn.f5LastInfo?.supportId || conn.lastSupportId || "?"})`,
+        {
+          kind: conn.f5ChallengeSince?.(f5Since) ? "challenge" : "rejected",
+          supportId: conn.f5LastInfo?.supportId || conn.lastSupportId || "",
+        },
+      );
     }
 
     const strictBody = await textInTable(
@@ -1329,14 +1448,22 @@ const checkPreapLot = async (conn, expectedLot, onLog) => {
 
   onLog("debug", "Navigating to Preapurement DS tab...");
   await waitForBadrIdle(conn, onLog, "before Preapurement tab", 120000);
-  await clickFirst(page, [
-    "a[href='#mainTab:tab3']",
-    "li[role='tab'] a:has-text('Preapurement DS')",
-    "li[role='tab'] a:has-text('Apurement DS')",
-  ]);
-  await page.waitForTimeout(1000);
+  // Python switch_to_declaration_tab() — click + panel-visible verification (×3).
+  const preapTabOk = await switchDeclarationTab(page, "tab3", "Preapurement DS");
+  if (!preapTabOk) {
+    if (typeof conn.f5Since === "function" && conn.f5Since(f5Since)) {
+      throw new BadrF5Error(
+        `F5 refused the Preapurement tab request (support ID ${conn.f5LastInfo?.supportId || conn.lastSupportId || "?"})`,
+        {
+          kind: conn.f5ChallengeSince?.(f5Since) ? "challenge" : "rejected",
+          supportId: conn.f5LastInfo?.supportId || conn.lastSupportId || "",
+        },
+      );
+    }
+    throw new Error("Preapurement tab not activated after 3 attempts");
+  }
   await waitForBadrIdle(conn, onLog, "Preapurement tab load", 120000);
-  onLog("debug", "✓ Preapurement tab opened");
+  onLog("debug", "✓ Preapurement tab opened (panel verified)");
 
   onLog("debug", "Checking for preapurement lot...", { expected: expectedLot });
 
@@ -1385,15 +1512,20 @@ const checkPreapLot = async (conn, expectedLot, onLog) => {
     );
 
     // F5 refused the tab-switch AJAX → the table will stay empty: stop polling.
-    if (
-      typeof conn.f5RejectedSince === "function" &&
-      conn.f5RejectedSince(f5Since)
-    ) {
+    if (typeof conn.f5Since === "function" && conn.f5Since(f5Since)) {
       onLog(
         "warn",
-        "⚠ F5 rejected the Preapurement tab request — stopping the read (will refresh and retry)",
+        "⚠ F5 refused the Preapurement tab request (Request Rejected or JS challenge) — stopping the read (will reload and retry)",
       );
-      break;
+      // Throw at once: the read below would stall 120 s (default timeout) on a
+      // table whose AJAX callback was refused and never re-rendered.
+      throw new BadrF5Error(
+        `F5 refused the Preapurement tab request (support ID ${conn.f5LastInfo?.supportId || conn.lastSupportId || "?"})`,
+        {
+          kind: conn.f5ChallengeSince?.(f5Since) ? "challenge" : "rejected",
+          supportId: conn.f5LastInfo?.supportId || conn.lastSupportId || "",
+        },
+      );
     }
 
     const body = await textInTable(page, "#mainTab\\:form3\\:table_preap_data");
@@ -1451,11 +1583,11 @@ const checkPreapLot = async (conn, expectedLot, onLog) => {
     (await page
       .locator("td:has-text('Nombre total des préapurements')")
       .first()
-      .innerText()
+      .innerText({ timeout: 3000 })
       .catch(() => "")) ||
     (await page
       .locator("body")
-      .innerText()
+      .innerText({ timeout: 5000 })
       .then((text) => {
         const normalizedBody = toUpperCompact(text);
         const m = normalizedBody.match(
@@ -2202,7 +2334,33 @@ export const runSigningJob = async ({
   onLog,
 }) => {
   const conn = new BADRConnection();
-  await conn.connect();
+  // Startup guard (badr_block_state.json, written when the F5 fuse tripped):
+  // while the IP cooldown has not expired, refuse to start — hammering a
+  // penalised IP only extends the block (Python startup_guard).
+  await assertNotBlocked(onLog);
+  try {
+    await conn.connect();
+  } catch (connectErr) {
+    // F5 doc failure mode 4: no HTTP answer at all (new TCP killed at TLS /
+    // fresh browser hangs) → network/IP-level block. Nothing in code helps:
+    // no reload, no Edge restart, no retry → record the cooldown so the next
+    // launch is refused until it expires (never hammer a penalised IP).
+    if (
+      isF5Error(connectErr) &&
+      ["ipblock", "login", "sticky"].includes(connectErr.kind)
+    ) {
+      const cooldownMin = config.f5?.blockCooldownMin ?? 30;
+      await writeBlockState({
+        reason: connectErr.message,
+        cooldownMin,
+      }).catch(() => {});
+      onLog(
+        "error",
+        `⛔ F5 a bloqué le login (${connectErr.kind}) — refroidissement ${cooldownMin} min écrit dans badr_block_state.json. Ne pas relancer avant expiration.`,
+      );
+    }
+    throw connectErr;
+  }
 
   // Expose the live connection so any failure path (chrono timeout, job crash,
   // process stop) can screenshot the current BADR screen for the failure email.
@@ -2363,6 +2521,10 @@ export const runSigningJob = async ({
     // Set when Edge/the page dies mid-LTA: stops the DUM loop, skips the
     // reprint recovery passes (they need a live browser) and halts the job.
     let browserClosed = false;
+    // Set when the F5 fuse trips / the single reconnect of the run is spent:
+    // stops the DUM loop, the reprint passes and the rest of the job (an IP
+    // penalty only gets deeper by hammering — the Python app stops and reports).
+    let f5Aborted = false;
 
     // Pass 1 = every DUM. Pass 2 = DUMs that failed in pass 1 only because
     // BADR was slow/overloaded (nothing signed), retried after a cooldown so a
@@ -2371,7 +2533,7 @@ export const runSigningJob = async ({
     for (let pass = 1; pass <= 2; pass++) {
       const passDums = pass === 1 ? lta.dums : [...deferredDums];
       if (pass === 2) {
-        if (browserClosed || passDums.length === 0) break;
+        if (browserClosed || f5Aborted || passDums.length === 0) break;
         const pauseS = Math.round(config.busy.secondPassPauseMs / 1000);
         emit(
           "info",
@@ -2489,6 +2651,11 @@ export const runSigningJob = async ({
           let done = false;
 
           for (let attempt = 1; attempt <= maxInternalErrorRetries; attempt++) {
+            // Start of the F5 observation window for this attempt: any F5 refusal
+            // (Request Rejected page or JS challenge) at/after this moment is
+            // caused by THIS attempt (see server/badrF5.js). Declared BEFORE the
+            // try so the catch block can read it.
+            const attemptStart = Date.now();
             try {
               emit(
                 "info",
@@ -2632,6 +2799,8 @@ export const runSigningJob = async ({
                   outputPdf: pdfPath,
                 },
               );
+              // Progress: reset the F5 fuse counter and clear any cooldown file.
+              await conn.noteProgress().catch(() => {});
               done = true;
               break;
             } catch (attemptError) {
@@ -2640,38 +2809,90 @@ export const runSigningJob = async ({
 
               if (isBrowserClosedError(attemptError)) throw attemptError;
 
+              // ── F5 BIG-IP ASM (server/badrF5.js) ─────────────────────────
+              // Fuse: too many F5 refusals without ANY progress since the last
+              // signed DUM → stop the whole run instead of hammering the IP.
+              if (typeof conn.f5FuseTripped === "function" && conn.f5FuseTripped()) {
+                throw new BadrF5Error(
+                  `F5 a refusé ${conn.f5RefusalsSinceProgress} requêtes depuis le dernier DUM signé — arrêt (fuse, support ID ${conn.f5LastInfo?.supportId || "?"})`,
+                  { kind: "fuse", supportId: conn.f5LastInfo?.supportId || "" },
+                );
+              }
+
+              // F5 refusal during THIS attempt: the tiny Request Rejected page
+              // OR the « Please enable JavaScript » challenge page served as
+              // the HTTP 200 answer to an AJAX POST — both tracked by the
+              // response watcher on the connection.
+              const f5Hit =
+                isF5Error(attemptError) ||
+                (typeof conn.f5Since === "function" && conn.f5Since(attemptStart));
+
               // BADR slow / overloaded — only safe to redo while nothing was
-              // sent to the signature yet.
+              // sent to the signature yet. Same restriction for an F5 refusal.
               const slowRetry =
                 !signAttempted && isBadrSlowError(attemptError);
+              // Sticky rejection exhausted / reconnect budget spent / IP-level
+              // block / refused login: never retried nor backed off — the run
+              // must stop (handled by the F5 STOP branch below).
+              const f5HardStop =
+                isF5Error(attemptError) &&
+                ["sticky", "session", "ipblock", "login", "fuse"].includes(
+                  attemptError.kind,
+                );
+              const f5Retry = !signAttempted && f5Hit && !f5HardStop;
 
               const shouldRetry =
                 (isBadrInternalError(attemptError) ||
                   isFormNotReadyError(attemptError) ||
-                  slowRetry) &&
+                  slowRetry ||
+                  f5Retry) &&
                 attempt < maxInternalErrorRetries;
 
               if (shouldRetry) {
-                const reason = isFormNotReadyError(attemptError)
-                  ? "Form not ready (iframe not yet rendered)"
-                  : isBadrInternalError(attemptError)
-                    ? "BADR internal error"
-                    : "BADR slow / page not ready";
-                // Let an overloaded BADR breathe before hitting it again.
-                const pauseMs = slowRetry
-                  ? config.busy.retryPauseMs * attempt
-                  : 0;
+                const reason = f5Retry
+                  ? "F5 refusal (Request Rejected / JS challenge)"
+                  : isFormNotReadyError(attemptError)
+                    ? "Form not ready (iframe not yet rendered)"
+                    : isBadrInternalError(attemptError)
+                      ? "BADR internal error"
+                      : "BADR slow / page not ready";
+                // F5 → exponential backoff 10 s / 30 s / 60 s ±20% (Python
+                // backoff_pause); otherwise let an overloaded BADR breathe.
+                const f5Backoff = config.f5?.backoffMs || [10000, 30000, 60000];
+                const pauseMs = f5Retry
+                  ? Math.round(
+                      f5Backoff[Math.min(attempt - 1, f5Backoff.length - 1)] *
+                        (0.8 + Math.random() * 0.4),
+                    )
+                  : slowRetry
+                    ? config.busy.retryPauseMs * attempt
+                    : 0;
                 emit(
                   "warn",
-                  `${reason} on DUM ${dum.dumNumber} — ${pauseMs ? `pausing ${Math.round(pauseMs / 1000)}s, then ` : ""}navigating to Accueil and retrying (attempt ${attempt}/${maxInternalErrorRetries})...`,
-                  { error: String(attemptError.message).split("\n")[0] },
+                  `${reason} on DUM ${dum.dumNumber} — ${pauseMs ? `pausing ${Math.round(pauseMs / 1000)}s, then ` : ""}${f5Retry ? "returning to Accueil and retrying" : "navigating to Accueil and retrying"} (attempt ${attempt}/${maxInternalErrorRetries})...`,
+                  {
+                    error: String(attemptError.message).split("\n")[0],
+                    ...(f5Retry
+                      ? {
+                          supportId:
+                            conn.f5LastInfo?.supportId || conn.lastSupportId || "",
+                        }
+                      : {}),
+                  },
                 );
                 if (pauseMs) await conn.page.waitForTimeout(pauseMs);
                 let recoveredAtAccueil = false;
                 try {
-                  recoveredAtAccueil = await recoverFromBadrInternalError(conn, emit);
+                  // F5: Accueil button → ONE reload (the TSPD script runs) →
+                  // menu back. Other errors: plain reload (previous behaviour).
+                  recoveredAtAccueil = f5Retry
+                    ? await recoverHomeAfterF5(conn, emit)
+                    : await recoverFromBadrInternalError(conn, emit);
                 } catch (recoverErr) {
                   if (isBrowserClosedError(recoverErr)) throw recoverErr;
+                  // F5 errors here are terminal for the run: reconnect budget
+                  // spent (BadrF5Error kind=session) — propagate to the abort.
+                  if (isF5Error(recoverErr)) throw recoverErr;
                   // Reload/Accueil itself was slow — the next attempt starts
                   // with navigateToAccueil anyway.
                   emit("warn", "Recovery navigation was slow — retrying anyway", {
@@ -2707,6 +2928,36 @@ export const runSigningJob = async ({
             );
             results.push(result);
             browserClosed = true;
+            break;
+          }
+
+          // F5 fuse tripped / the single reconnect of the run is spent → stop
+          // the whole run: hammering a penalised IP only deepens the block.
+          if (
+            isF5Error(error) &&
+            ["fuse", "session", "sticky", "ipblock", "login"].includes(
+              error.kind,
+            )
+          ) {
+            result.status = "failed";
+            result.reason = error.message;
+            emit(
+              "error",
+              `⛔ F5 STOP - DUM ${dum.dumNumber} LTA N°${lta.ltaRef}: ${error.message}`,
+            );
+            results.push(result);
+            f5Aborted = true;
+            if (
+              error.kind === "fuse" ||
+              error.kind === "sticky" ||
+              error.kind === "ipblock" ||
+              error.kind === "login"
+            ) {
+              await writeBlockState({
+                reason: error.message,
+                cooldownMin: config.f5?.blockCooldownMin ?? 30,
+              }).catch(() => {});
+            }
             break;
           }
 
@@ -2763,7 +3014,7 @@ export const runSigningJob = async ({
     // ── Recovery reprint pass ──────────────────────────────────────────────
     // For DUMs marked "already_signed" (declaration was signed but PDF never
     // saved), try to reprint them using the signed_series.csv.
-    const alreadySignedResults = browserClosed
+    const alreadySignedResults = browserClosed || f5Aborted
       ? []
       : results.filter(
           (r) => r.ltaRef === lta.ltaRef && r.status === "already_signed",
@@ -2854,9 +3105,10 @@ export const runSigningJob = async ({
       );
       // Reprinting needs a live browser — skip the whole pass (and its
       // "no CSV entry" warning spam) when Edge is gone.
-      const stillMissing = browserClosed
-        ? []
-        : missingChecks.filter((x) => x.missing).map((x) => x.r);
+      const stillMissing =
+        browserClosed || f5Aborted
+          ? []
+          : missingChecks.filter((x) => x.missing).map((x) => x.r);
 
       if (stillMissing.length > 0) {
         const seriesMap = await loadSignedSeriesCsv(csvPath);
@@ -3054,6 +3306,15 @@ export const runSigningJob = async ({
         "error",
         `⛔ Job stopped: the browser was closed during LTA ${lta.ltaRef}. ` +
           `Remaining LTAs were not started — relaunch to resume.`,
+      );
+      break;
+    }
+
+    if (f5Aborted) {
+      emit(
+        "error",
+        `⛔ Job stopped: F5 kept refusing requests during LTA ${lta.ltaRef} (fuse / reconnect budget). ` +
+          `Remaining LTAs were not started — badr_block_state.json holds the cooldown.`,
       );
       break;
     }

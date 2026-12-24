@@ -9,11 +9,17 @@ import {
   detachHumanLayer,
   clickHuman,
 } from "./humanLayer.js";
-
-// F5 BIG-IP ASM « Request Rejected » page: a tiny page (a few hundred bytes) with
-// title/body « The requested URL was rejected … Your support ID is: NNN ». Real app
-// pages are far bigger, so the size guard avoids any false positive.
-const F5_REJECT_MAX_HTML = 60000;
+import {
+  BadrF5Error,
+  badrNetHookInit,
+  isRejectedPage,
+  recoverHome,
+  pageState,
+  screenInfo,
+  clearBlockState,
+  solveChallengeByReload,
+} from "./badrF5.js";
+import { acceptBadrDialogs } from "./tabNav.js";
 
 export class BADRConnection {
   constructor() {
@@ -30,6 +36,24 @@ export class BADRConnection {
     // waiting the whole 5-minute busy timeout.
     this.lastF5XhrAt = 0;
     this.lastF5XhrInfo = null;
+    // F5 JS challenge page (« Please enable JavaScript… », 7–8 KB, /TSPD/…?type=10)
+    // served as the HTTP 200 answer to an AJAX POST: JSF ignores it → the
+    // "Traitement en cours" veil never clears → same early-exit as a rejection.
+    this.lastF5ChallengeAt = 0;
+    this.lastF5ChallengeInfo = null;
+    // Non-beacon F5 refusals: total for the run + since the last progress (a DUM
+    // signed / a login OK). The fuse stops a run that keeps being refused
+    // without progress instead of hammering the IP.
+    this.f5Refusals = 0;
+    this.f5RefusalsSinceProgress = 0;
+    this.f5LastInfo = null;
+    this.f5FuseAt = 0;
+    // Reconnects (logins) done AFTER the initial login — the Python app allows
+    // ONE per run (ensure_badr_session: a 2nd session expiry stops the run).
+    this.reloginCount = 0;
+    // Sticky « Request Rejected » recoveries done this run (clear cookies + ONE
+    // reload each). Capped: a second rejection after the cookie clear = stop.
+    this.stickyRejections = 0;
   }
 
   /**
@@ -40,18 +64,9 @@ export class BADRConnection {
    */
   async isF5Rejected() {
     try {
-      const info = await this.page.evaluate(() => ({
-        title: document.title || "",
-        text: document.body ? String(document.body.innerText || "").slice(0, 3000) : "",
-        len: (document.documentElement.outerHTML || "").length,
-      }));
-      const low = `${info.title} ${info.text}`.toLowerCase();
-      const hit =
-        low.includes("request rejected") ||
-        low.includes("requested url was rejected");
-      if (!hit || info.len > F5_REJECT_MAX_HTML) return false;
-      const m = info.text.match(/support\s*id\s*is\s*:?\s*<?(\d{5,})/i);
-      this.lastSupportId = m ? m[1] : "";
+      const r = await isRejectedPage(this.page);
+      if (!r.rej) return false;
+      if (r.sid) this.lastSupportId = r.sid;
       return true;
     } catch {
       return false;
@@ -80,19 +95,16 @@ export class BADRConnection {
     }
   }
 
-  /** 'home' (iframeMenu / hab_index), 'session' (session-active prompt), 'login', 'unknown'. */
+  /**
+   * Page state read from the DOM (never the URL alone):
+   * 'home' | 'session' (session-active prompt) | 'login' | 'rejected' (F5
+   * Request Rejected page) | 'challenge' (F5 "Please enable JavaScript" page)
+   * | 'unknown'.
+   */
   async loginPageState() {
     try {
-      return await this.page.evaluate(() => {
-        const q = (id) => document.getElementById(id);
-        const href = location.href.toLowerCase();
-        const len = (document.documentElement.outerHTML || "").length;
-        if (q("iframeMenu") || (href.includes("hab_index") && len > 20000))
-          return "home";
-        if (q("connexionForm:sessionConnexionId")) return "session";
-        if (q("connexionForm:pwdConnexionId")) return "login";
-        return "unknown";
-      });
+      const st = await pageState(this.page);
+      return st.state;
     } catch {
       return "unknown";
     }
@@ -179,7 +191,23 @@ export class BADRConnection {
     const pages = this.context.pages();
     this.page = pages.length ? pages[0] : await this.context.newPage();
     this.page.setDefaultTimeout(config.timeout);
+    // F5 network hook (badrF5.js): XMLHttpRequest wrap installed in EVERY
+    // frame/document before page scripts — keeps the last response heads/tails
+    // (challenge page in an AJAX answer, support IDs) that the page-level
+    // response watcher cannot read reliably inside iframes.
+    await this.context
+      .addInitScript(badrNetHookInit)
+      .catch((e) =>
+        logger.warn({ err: e.message }, "addInitScript(badrNetHookInit) failed"),
+      );
+    for (const p of this.context.pages()) {
+      await p.evaluate(badrNetHookInit).catch(() => {});
+    }
     this.watchF5Responses(this.page);
+    // Playwright auto-DISMISSES window.confirm() when no dialog listener is
+    // attached → BADR's « Les modifications apportées … Voulez-vous continuer ? »
+    // returned false and the tab switch was cancelled (doc §1.1). Accept them.
+    acceptBadrDialogs(this.page);
   }
 
   /**
@@ -203,8 +231,18 @@ export class BADRConnection {
         const ct = String(headers["content-type"] || "").toLowerCase();
         if (ct && !ct.includes("html") && !ct.includes("text")) return;
         const text = await res.text().catch(() => "");
-        if (!text || text.length > 3000) return;
-        if (!/request rejected|requested url was rejected/i.test(text)) return;
+        if (!text || text.length > 12000) return;
+        const low = text.toLowerCase();
+        const isRejected =
+          low.includes("request rejected") ||
+          low.includes("requested url was rejected");
+        // F5 JS challenge served as the HTTP 200 answer to an AJAX POST
+        // ("Please enable JavaScript to view the page content… Support ID").
+        const isChallenge =
+          !isRejected &&
+          (low.includes("please enable javascript") ||
+            (low.includes("support id is:") && text.length <= 30000));
+        if (!isRejected && !isChallenge) return;
         const m = text.match(/support\s*id\s*(?:is)?\s*:?\s*<?(\d{5,})/i);
         let source = "";
         try {
@@ -214,17 +252,51 @@ export class BADRConnection {
         } catch {
           /* postData unavailable for this request type */
         }
-        this.lastF5XhrAt = Date.now();
-        this.lastF5XhrInfo = {
-          at: this.lastF5XhrAt,
-          url: url.replace(/^https?:\/\/[^/]+/, ""),
+        const path = url.replace(/^https?:\/\/[^/]+/, "");
+        // AppDynamics telemetry beacons are NOT BADR traffic: a refusal there is
+        // noise and must never count as a session signal or toward the fuse.
+        if (/appdEum|adrum/i.test(path)) {
+          logger.debug({ url: path }, "F5 refusal on an AppDynamics beacon (ignored)");
+          return;
+        }
+        // F5's own TSPD bootstrap/scripts (/TSPD/?type=10|11|20…) are served to
+        // every browser and their JS/HTML mentions « Please enable JavaScript »:
+        // never a refusal of OUR request (observed: type=20 counted as challenge).
+        if (/^\/?TSPD\//i.test(path) || /\/TSPD\//i.test(path)) {
+          logger.debug({ url: path }, "F5 TSPD asset (ignored for refusal counting)");
+          return;
+        }
+        const info = {
+          at: Date.now(),
+          url: path,
           source,
           supportId: m ? m[1] : "",
+          kind: isChallenge ? "challenge" : "rejected",
         };
+        if (isChallenge) {
+          this.lastF5ChallengeAt = info.at;
+          this.lastF5ChallengeInfo = info;
+        } else {
+          this.lastF5XhrAt = info.at;
+          this.lastF5XhrInfo = info;
+        }
+        this.f5Refusals += 1;
+        this.f5RefusalsSinceProgress += 1;
+        this.f5LastInfo = info;
         logger.warn(
-          { ...this.lastF5XhrInfo },
-          "F5 'Request Rejected' on an XHR/document response",
+          info,
+          isChallenge
+            ? "F5 'Please enable JavaScript' challenge page served to an XHR (BlockUI will stay up)"
+            : "F5 'Request Rejected' on an XHR/document response",
         );
+        const fuse = config.f5?.fuseRefusals ?? 8;
+        if (this.f5RefusalsSinceProgress >= fuse && !this.f5FuseAt) {
+          this.f5FuseAt = info.at;
+          logger.error(
+            { count: this.f5RefusalsSinceProgress, ...info },
+            "F5 fuse tripped — too many refusals without progress; the run will stop",
+          );
+        }
       } catch {
         /* a watcher error must never affect the page */
       }
@@ -234,6 +306,46 @@ export class BADRConnection {
   /** True when F5 refused an XHR/document response at/after `sinceMs`. */
   f5RejectedSince(sinceMs) {
     return this.lastF5XhrAt >= sinceMs;
+  }
+
+  /** True when an F5 JS challenge page answered an XHR at/after `sinceMs`. */
+  f5ChallengeSince(sinceMs) {
+    return this.lastF5ChallengeAt >= sinceMs;
+  }
+
+  /** Any non-beacon F5 refusal (Request Rejected OR JS challenge) since `sinceMs`. */
+  f5Since(sinceMs) {
+    return this.f5RejectedSince(sinceMs) || this.f5ChallengeSince(sinceMs);
+  }
+
+  /** True once the refusal fuse tripped (too many F5 refusals without progress). */
+  f5FuseTripped() {
+    return this.f5FuseAt > 0;
+  }
+
+  /**
+   * Throws kind "fuse" when the refusal fuse tripped. Called before every
+   * network step of the recovery/login flows: once tripped, NOT ONE more
+   * request is sent (observed 16:39: the fuse tripped on the 8th refusal but the
+   * flow still went on to a 2nd sticky recovery + login POST = 9th refusal).
+   */
+  throwIfFuse() {
+    if (this.f5FuseTripped()) {
+      throw new BadrF5Error(
+        `F5 a refusé ${this.f5RefusalsSinceProgress} requêtes depuis le dernier DUM signé — arrêt (fuse, support ID ${this.f5LastInfo?.supportId || this.lastSupportId || "?"})`,
+        {
+          kind: "fuse",
+          supportId: this.f5LastInfo?.supportId || this.lastSupportId || "",
+        },
+      );
+    }
+  }
+
+  /** Progress (DUM signed / login OK): resets the fuse counter + cooldown file. */
+  async noteProgress() {
+    this.f5RefusalsSinceProgress = 0;
+    this.f5FuseAt = 0;
+    await clearBlockState().catch(() => {});
   }
 
   async fillAndVerify(selector, value) {
@@ -247,23 +359,57 @@ export class BADRConnection {
     }
   }
 
-  async navigateAndLogin() {
-    await this.page.goto(config.badr.url, { waitUntil: "domcontentloaded" });
+  /**
+   * Open the BADR login URL. A navigation that gets NO http answer at all within
+   * the timeout is F5 doc failure mode 4 (network/IP-level block: new TCP killed
+   * at TLS / fresh browser hangs). Nothing in code helps then — no reload, no
+   * Edge restart, no retry: stop and let the cooldown expire (do NOT hammer).
+   */
+  async gotoLoginPage() {
+    try {
+      await this.page.goto(config.badr.url, { waitUntil: "domcontentloaded" });
+    } catch (navErr) {
+      const msg = String(navErr?.message || "");
+      if (navErr?.name === "TimeoutError" || /Timeout \d+ms exceeded/i.test(msg)) {
+        throw new BadrF5Error(
+          `BADR ne répond pas (navigation sans réponse HTTP — blocage réseau/IP probable, mode 4 F5): ${msg.split("\n")[0]}`,
+          { kind: "ipblock" },
+        );
+      }
+      throw navErr;
+    }
+  }
+
+  async navigateAndLogin(opts = {}) {
+    this.throwIfFuse();
+    // atLoginPage: the caller already loaded the login URL after clearing the
+    // cookies (sticky-rejection recovery) — no second goto (one reload only).
+    if (!opts.atLoginPage) await this.gotoLoginPage();
 
     // F5 ASM « Request Rejected » at opening: bound to the profile's ASM cookies
     // (TSPD_101 / TS* / JSESSIONID) → clear cookies + ONE reload. Reloading
     // without clearing, or waiting, never helps (the refusal is cookie-sticky).
     if (await this.isF5Rejected()) {
+      if (opts.atLoginPage) {
+        // The recovery reload (cookies already cleared) was refused again → stop.
+        throw new BadrF5Error(
+          `F5 'Request Rejected' persists after clearing cookies (support ID ${this.lastSupportId || "?"})`,
+          { kind: "sticky", supportId: this.lastSupportId || "" },
+        );
+      }
       logger.warn(
         { supportId: this.lastSupportId || "?" },
         "F5 'Request Rejected' at login page — clearing automation profile cookies and reloading once",
       );
       await this.clearProfileCookies();
       await this.page.waitForTimeout(800);
-      await this.page.goto(config.badr.url, { waitUntil: "domcontentloaded" });
+      await this.gotoLoginPage();
       if (await this.isF5Rejected()) {
-        throw new Error(
+        // Second rejection after the ONE allowed cookie-clear + reload → stop
+        // (the Python app reports a block here, it does not loop).
+        throw new BadrF5Error(
           `F5 'Request Rejected' persists after clearing cookies (support ID ${this.lastSupportId || "?"})`,
+          { kind: "sticky", supportId: this.lastSupportId || "" },
         );
       }
       logger.info("Login page reloaded without F5 rejection");
@@ -271,6 +417,19 @@ export class BADRConnection {
 
     // Persistent profile: a leftover BADR session may land directly on Accueil.
     let state = await this.loginPageState();
+    if (state === "challenge") {
+      // F5 JS challenge (« Please enable JavaScript ») served as the document:
+      // ONE reload runs the TSPD script → login form / Accueil / rejected.
+      logger.warn("F5 JS challenge on the login URL — one reload (TSPD script)");
+      await solveChallengeByReload(this.page, 30000);
+      state = await this.loginPageState();
+    }
+    if (state === "rejected") {
+      throw new BadrF5Error(
+        `F5 'Request Rejected' on the login URL after reload (support ID ${this.lastSupportId || "?"})`,
+        { kind: "sticky", supportId: this.lastSupportId || "" },
+      );
+    }
     if (state === "home") {
       logger.info("BADR session already active (persistent profile) — skipping login");
       return;
@@ -331,25 +490,40 @@ export class BADRConnection {
 
     if (outcome !== "home") {
       const msgs = await this.loginMessages();
+      if (outcome === "rejected") {
+        // The login POST / page was answered by an F5 refusal page.
+        throw new BadrF5Error(
+          `BADR login refused by F5 (support ID ${this.lastF5XhrInfo?.supportId || this.lastSupportId || "?"})`,
+          {
+            kind: "login",
+            supportId: this.lastF5XhrInfo?.supportId || this.lastSupportId || "",
+          },
+        );
+      }
       throw new Error(
         `BADR login failed (state=${outcome}${msgs.length ? `, message: ${msgs.join(" | ")}` : ""})`,
       );
     }
     logger.info("BADR login successful — Accueil loaded");
+    await this.noteProgress();
   }
 
   /** Fill the password, click Connexion, wait for the outcome. */
   async submitLogin() {
+    this.throwIfFuse();
     await this.fillAndVerify(
       "#connexionForm\\:pwdConnexionId",
       config.badr.password,
     );
     await humanPause(this.page, 400, 1500); // pause before submitting, as a person would
+    const submittedAt = Date.now();
     // clickHuman: real mouse path to the button, native click if the layer
     // cannot act (HUMAN_STEALTH=false, covered/disabled…).
     await clickHuman(this.page.locator("#connexionForm\\:login"));
     logger.info("Connexion clicked — waiting for BADR login outcome...");
-    return this.waitLoginOutcome(45000);
+    // submittedAt: an F5 « Request Rejected » as the answer to THIS POST is a
+    // refusal of the login itself (the page stays the form — no rejection page).
+    return this.waitLoginOutcome(45000, submittedAt);
   }
 
   /**
@@ -369,12 +543,17 @@ export class BADRConnection {
   }
 
   /** Poll the page until home / session prompt / login error / F5 rejection. */
-  async waitLoginOutcome(timeoutMs) {
+  async waitLoginOutcome(timeoutMs, sinceMs = 0) {
     const deadline = Date.now() + timeoutMs;
     let state = "unknown";
     while (Date.now() < deadline) {
       await this.page.waitForTimeout(750).catch(() => {});
+      this.throwIfFuse();
       if (await this.isF5Rejected()) return "rejected";
+      // F5 refused the login XHR itself (watcher): the form simply stays up,
+      // so without this the outcome would read "session"/"login" and the code
+      // would click again (observed 16:35–16:40: 7 refused POSTs in a row).
+      if (sinceMs && this.f5RejectedSince(sinceMs)) return "rejected";
       state = await this.loginPageState();
       if (state === "home" || state === "session") return state;
       if (state === "login") {
@@ -396,6 +575,17 @@ export class BADRConnection {
       this.freshLogin = true;
       return;
     } catch (firstErr) {
+      // A login that REACHED BADR and was refused (F5 or wrong credentials) is
+      // not retried: no login loops — each retry is one more refused POST from
+      // the same IP (the Python app stops and reports instead).
+      if (
+        firstErr?.name === "BadrF5Error" ||
+        /BADR login failed|Request Rejected|request rejected|refused by F5/i.test(
+          String(firstErr?.message || ""),
+        )
+      ) {
+        throw firstErr;
+      }
       logger.warn(
         { err: String(firstErr && firstErr.message).split("\n")[0] },
         "First BADR connect/login attempt failed — restarting Edge once",
@@ -418,41 +608,210 @@ export class BADRConnection {
     }
   }
 
-  async navigateToAccueil() {
-    const parsed = new URL(config.badr.url);
-    const pathParts = parsed.pathname.split("/").filter(Boolean);
-    const contextRoot = pathParts.length ? `/${pathParts[0]}` : "";
-    const accueilUrl = `${parsed.origin}${contextRoot}/views/hab/hab_index.xhtml`;
-    // Right after login BADR already shows Accueil: loading it again is a visible
-    // refresh and one more request for nothing. Only the first call after
-    // connect() can skip; later calls reload to start from a clean page.
-    const freshLogin = this.freshLogin;
-    this.freshLogin = false;
-    if (freshLogin && this.page.url().startsWith(accueilUrl)) {
-      await this.page.waitForLoadState("networkidle").catch(() => {});
-      await this.page.waitForTimeout(1200);
-      return;
-    }
-    await this.page.goto(accueilUrl, { waitUntil: "networkidle" });
-    await this.page.waitForTimeout(1200);
-    // Direct jump to hab_index without a valid session = F5 « Request Rejected ».
-    // One recovery: clear the ASM cookies, log in again, then retry Accueil.
-    if (await this.isF5Rejected()) {
-      logger.warn(
-        { supportId: this.lastSupportId || "?" },
-        "F5 'Request Rejected' on Accueil — session lost; clearing cookies and logging in again",
+  /**
+   * One reconnect per run (Python ensure_badr_session): the initial login in
+   * connect() is free; a later session loss may reconnect ONCE. A second loss
+   * stops the run — never a login loop.
+   */
+  async ensureSession(reason) {
+    this.reloginCount += 1;
+    const max = config.f5?.maxReconnectsPerRun ?? 1;
+    if (this.reloginCount > max) {
+      throw new BadrF5Error(
+        `Session BADR expirée de nouveau (${reason}) — reconnexion déjà utilisée (max ${max} par run) → arrêt`,
+        { kind: "session", supportId: this.lastSupportId || "" },
       );
-      await this.clearProfileCookies();
-      await this.page.waitForTimeout(800);
-      await this.navigateAndLogin();
-      await this.page.goto(accueilUrl, { waitUntil: "networkidle" });
-      await this.page.waitForTimeout(1200);
-      if (await this.isF5Rejected()) {
-        throw new Error(
-          `F5 'Request Rejected' on Accueil after re-login (support ID ${this.lastSupportId || "?"})`,
+    }
+    logger.warn(
+      { reason, relogin: this.reloginCount, max },
+      "BADR session lost — reconnecting (the single reconnect allowed per run)",
+    );
+    await this.navigateAndLogin();
+  }
+
+  /**
+   * F5 « Request Rejected » is sticky on the profile's ASM cookies (TSPD_101 /
+   * TS* / JSESSIONID): the ONLY way out is to clear the cookies + ONE reload of
+   * the login URL (F5 doc §10.3). A refusal page is NOT a lost session: this
+   * never touches the reconnect budget and never loops — a refusal that persists
+   * after the cookie clear throws kind "sticky" and stops the run.
+   * Returns the state reached after the reload: "login" | "home" | "session".
+   */
+  async recoverStickyRejection(reason) {
+    this.throwIfFuse();
+    this.stickyRejections += 1;
+    const max = config.f5?.maxStickyRejections ?? 2;
+    const supportId = this.lastSupportId || this.lastF5XhrInfo?.supportId || "";
+    if (this.stickyRejections > max) {
+      throw new BadrF5Error(
+        `F5 « Request Rejected » répété (${this.stickyRejections}e fois dans ce run, support ID ${supportId || "?"}) → arrêt`,
+        { kind: "sticky", supportId },
+      );
+    }
+    logger.warn(
+      { reason, n: this.stickyRejections, max, supportId: supportId || "?" },
+      "F5 « Request Rejected » — clearing the profile cookies + ONE reload of the login URL (sticky recovery)",
+    );
+    await this.clearProfileCookies();
+    await this.page.waitForTimeout(800);
+    await this.gotoLoginPage(); // BadrF5Error kind ipblock propagates as-is
+    await this.page.waitForTimeout(1200);
+    if (await this.isF5Rejected()) {
+      throw new BadrF5Error(
+        `F5 « Request Rejected » persiste après effacement des cookies (support ID ${this.lastSupportId || "?"}) → arrêt`,
+        { kind: "sticky", supportId: this.lastSupportId || supportId },
+      );
+    }
+    let st = await this.loginPageState();
+    if (st === "challenge") {
+      // Fresh TSPD cookie: one more reload runs the script → login / home.
+      await solveChallengeByReload(this.page, 45000);
+      st = await this.loginPageState();
+      if (st === "rejected") {
+        throw new BadrF5Error(
+          `F5 « Request Rejected » après rechargement suivant le challenge (support ID ${this.lastSupportId || "?"}) → arrêt`,
+          { kind: "sticky", supportId: this.lastSupportId || supportId },
         );
       }
     }
+    logger.info(
+      { state: st, n: this.stickyRejections },
+      "✓ Sticky F5 rejection cleared (cookies cleared + one reload)",
+    );
+    return st;
+  }
+
+  /**
+   * Return to Accueil WITHOUT goto(hab_index) — the direct jump is what returns
+   * F5 « Request Rejected » (the Python app's rule #1).
+   *   • already on Accueil (shell home + content iframe clear) → nothing to do;
+   *   • transient "unknown" (document swapping) → settle-poll, never a reconnect;
+   *   • logged in but content not Accueil (search screen / stuck veil) →
+   *     Accueil button, then ONE reload;
+   *   • F5 JS challenge → one full reload (the TSPD script runs);
+   *   • F5 Request Rejected → clear cookies + ONE reload, then login normally
+   *     (sticky recovery — NOT a reconnect);
+   *   • session really lost (login / session prompt) → the single reconnect.
+   */
+  async navigateToAccueil() {
+    this.throwIfFuse();
+    // The shell (#iframeMenu + h3 menu) is ALWAYS hab_index while logged in —
+    // the working screen lives in the iframeMenu iframe. "On Accueil" therefore
+    // means shell home AND content iframe clear (screenInfo().onAccueil), never
+    // just pageState() === "home" (which was true even on ded_gestion.xhtml).
+    let info = await screenInfo(this.page);
+
+    // Right after an AJAX answer / reload the document can be transiently
+    // "unknown" for a few seconds. Treating that as a lost session is what
+    // burned the single reconnect at 16:16:53 — wait for the state to settle.
+    if (info.shell === "unknown") {
+      const t0 = Date.now();
+      while (info.shell === "unknown" && Date.now() - t0 < 8000) {
+        await this.page.waitForTimeout(400).catch(() => {});
+        info = await screenInfo(this.page);
+      }
+      logger.info(
+        { shell: info.shell, waitedMs: Date.now() - t0 },
+        "Accueil demandé — état stabilisé",
+      );
+    }
+
+    if (info.shell === "home" && info.onAccueil) {
+      // Already there — no navigation, no extra request. BADR never reaches
+      // networkidle: never wait on it (it hung ~120 s).
+      await this.page.waitForTimeout(500);
+      return;
+    }
+
+    if (info.shell === "home") {
+      // Logged in, but the content iframe still shows the declaration/search
+      // screen or a stuck « en cours de traitement » veil: Accueil button first,
+      // then ONE reload (the app lands back on Accueil on its own).
+      logger.info(
+        { decl: info.decl, busy: info.busy, iframes: info.iframes.map((i) => i.href) },
+        "Not on Accueil content — Accueil button / one reload (F5 rules)",
+      );
+      if (await recoverHome(this.page)) {
+        logger.info("✓ Back on BADR Accueil (content iframe cleared)");
+        return;
+      }
+      // The reload itself can be answered by F5 (rejected/challenge) or land on
+      // the login / session-prompt page — re-classify what we actually have.
+      info = await screenInfo(this.page);
+      if (info.shell === "home") {
+        if (info.onAccueil) return;
+        // Logged in, shell + menu usable, content iframe still on a declaration/
+        // search screen (never settled after the reload): the DUM flow re-opens
+        // « Modifier une déclaration » from the menu, so proceed instead of
+        // throwing the run away.
+        logger.warn(
+          { decl: info.decl, busy: info.busy, iframes: info.iframes.map((i) => i.href) },
+          "Accueil content not clear after button/reload — continuing on the home shell (menu usable)",
+        );
+        return;
+      }
+    }
+
+    if (info.shell === "challenge") {
+      // F5 JS challenge page on top: ONE full reload runs the TSPD script and
+      // lands on Accueil / login / a Request Rejected page.
+      logger.warn("F5 JS challenge page — one reload (TSPD script)");
+      if (await recoverHome(this.page)) {
+        logger.info("✓ Back on BADR Accueil after challenge reload");
+        return;
+      }
+      info = await screenInfo(this.page);
+      if (info.shell === "home") {
+        if (!info.onAccueil) await recoverHome(this.page).catch(() => false);
+        logger.info("✓ Back on BADR Accueil after challenge reload (home shell)");
+        return;
+      }
+    }
+
+    if (info.shell === "rejected") {
+      // Sticky F5 refusal: clear cookies + ONE reload of the login URL, then a
+      // normal login (atLoginPage → no second goto). Never the reconnect budget.
+      const st = await this.recoverStickyRejection("Accueil demandé");
+      if (st === "login" || st === "session") {
+        await this.navigateAndLogin({ atLoginPage: true });
+      }
+      const after = await screenInfo(this.page);
+      if (after.shell === "home") {
+        if (!after.onAccueil) await recoverHome(this.page).catch(() => false);
+        logger.info("✓ Back on BADR Accueil (sticky rejection cleared)");
+        return;
+      }
+      throw new BadrF5Error(
+        `Impossible de revenir sur l'Accueil BADR après effacement des cookies (état=${await this.loginPageState()}, support ID ${this.lastSupportId || "?"})`,
+        { kind: "sticky", supportId: this.lastSupportId || "" },
+      );
+    }
+
+    if (info.shell === "login" || info.shell === "session") {
+      // Real session loss → the single reconnect allowed per run (it does its
+      // own goto(login URL) + login).
+      await this.ensureSession(`Accueil demandé (état=${info.shell})`);
+      const after2 = await screenInfo(this.page);
+      if (after2.shell === "home") {
+        if (!after2.onAccueil) await recoverHome(this.page).catch(() => false);
+        logger.info("✓ Back on BADR Accueil after reconnect (home shell)");
+        return;
+      }
+    }
+
+    const state1 = await this.loginPageState();
+    if (state1 === "rejected") {
+      // Rejection appeared between reads — same sticky recovery.
+      const st = await this.recoverStickyRejection("Accueil demandé (rejet tardif)");
+      if (st === "login" || st === "session") {
+        await this.navigateAndLogin({ atLoginPage: true });
+      }
+      if ((await screenInfo(this.page)).onAccueil) return;
+    }
+    throw new BadrF5Error(
+      `Impossible de revenir sur l'Accueil BADR (état=${await this.loginPageState()}, support ID ${this.lastSupportId || "?"})`,
+      { kind: "rejected", supportId: this.lastSupportId || "" },
+    );
   }
 
   async disconnect() {

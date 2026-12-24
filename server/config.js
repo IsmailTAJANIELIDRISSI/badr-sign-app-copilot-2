@@ -132,6 +132,7 @@ export const config = {
     "OUSSAMA FARIS <OUSSAMA.FARIS@medafrica-log.com>",
     "Hamza KNINIS <hamza.kninis@medafrica-log.com>",
     "Nouhaila ELALLALI <nouhaila.elallali@medafrica-log.com>",
+    "TAJANI EL IDRISSI ISMAIL <ismail.tajani@medafrica-log.com>",
   ]),
   whatsapp: {
     enabled: toBool(process.env.WHATSAPP_ENABLED, false),
@@ -167,6 +168,30 @@ export const config = {
     retryPauseMs: toInt(process.env.BADR_BUSY_RETRY_PAUSE_MS, 15000),
     // Pause before the end-of-LTA second pass over DUMs that failed on slowness.
     secondPassPauseMs: toInt(process.env.BADR_SECOND_PASS_PAUSE_MS, 60000),
+  },
+  // F5 BIG-IP ASM handling (server/badrF5.js) — port of the Python app rules:
+  // recognise the exact F5 response, do the ONE recovery F5 expects, resume from
+  // the checkpoint. Never loop, never re-login repeatedly, never hammer an IP.
+  f5: {
+    // Exponential backoff on an F5 recovery, per attempt (ms, ±20% jitter).
+    backoffMs: [10000, 30000, 60000],
+    // Max F5 recoveries per DUM (pass 1: 3 attempts) — same as the Python
+    // f5_retry_max = 3.
+    maxRetriesPerDum: 3,
+    // Reconnects (logins) allowed per run AFTER the initial login. The Python
+    // app allows ONE (ensure_badr_session: a 2nd expiry stops the run).
+    maxReconnectsPerRun: toInt(process.env.BADR_F5_MAX_RECONNECTS, 1),
+    // Sticky « Request Rejected » recoveries per run (clear cookies + ONE reload
+    // each — F5 doc §10.3). Not a reconnect: a refusal page is not a lost
+    // session. A refusal that persists after the cookie clear stops the run.
+    maxStickyRejections: toInt(process.env.BADR_F5_MAX_STICKY, 2),
+    // Fuse: after this many non-beacon F5 refusals with NO DUM completed since
+    // the last one, the run stops instead of hammering (each refusal can deepen
+    // the IP penalty). Reset on every completed DUM / successful login.
+    fuseRefusals: toInt(process.env.BADR_F5_FUSE_REFUSALS, 8),
+    // Cooldown written to badr_block_state.json when the fuse trips (minutes).
+    // While it has not expired, a new run refuses to start (startup guard).
+    blockCooldownMin: toInt(process.env.BADR_BLOCK_COOLDOWN_MIN, 30),
   },
   // Human-like timing. The point is NOT to hide the browser (it is a real Edge
   // with a real profile) but to stop the WORK RHYTHM from looking mechanical:
