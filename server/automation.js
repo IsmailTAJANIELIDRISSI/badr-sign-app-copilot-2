@@ -2349,6 +2349,11 @@ export const createLtaWatchdog = ({ budgetMs, stallMs, onSlow, onStuck }) => {
     markProgress: () => {
       lastProgressAt = Date.now();
     },
+    // A planned wait (hourly DUM cap) is not a stall: idle time starts counting
+    // only when it ends.
+    hold: (ms) => {
+      lastProgressAt = Date.now() + ms;
+    },
     clear: () => {
       if (timer) clearTimeout(timer);
       timer = null;
@@ -2673,7 +2678,17 @@ export const runSigningJob = async ({
         // 2–4 s between DUMs + at most 30 DUMs per rolling hour (Python
         // between_items_pause — config/pacing.json max_items_per_hour = 30).
         {
-          const betweenMs = await betweenItems(`DUM ${dum.dumNumber}`);
+          const betweenMs = await betweenItems(`DUM ${dum.dumNumber}`, (ms, max) => {
+            chronoTimers.forEach((timer) => timer.hold(ms));
+            const resumeAt = new Date(Date.now() + ms).toLocaleTimeString("fr-FR", {
+              hour: "2-digit",
+              minute: "2-digit",
+            });
+            emit(
+              "warn",
+              `⏸️ Hourly limit reached (${max} DUMs per hour) — waiting ${Math.ceil(ms / 60000)} min, DUM ${dum.dumNumber} starts around ${resumeAt}. Do not close the app.`,
+            );
+          });
           if (betweenMs >= 1500) {
             emit(
               "debug",

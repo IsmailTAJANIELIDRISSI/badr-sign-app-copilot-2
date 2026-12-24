@@ -690,15 +690,35 @@ function App() {
   };
 
   const run = async () => {
-    const r = await fetch("/api/jobs/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        shipperByFileName: shippers,
-        fileNames: selectedFileNames,
-      }),
-    });
-    const data = await r.json();
+    // A refused or failed start keeps the current job view and says why
+    // (the server answers 409 while another BADR bot is running).
+    let data = {};
+    try {
+      const r = await fetch("/api/jobs/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shipperByFileName: shippers,
+          fileNames: selectedFileNames,
+        }),
+      });
+      data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.jobId) {
+        pushToast({
+          tone: "error",
+          title: "Traitement non lancé",
+          detail: data.error || `Le serveur a répondu ${r.status}.`,
+        });
+        return;
+      }
+    } catch (error) {
+      pushToast({
+        tone: "error",
+        title: "Traitement non lancé",
+        detail: `Serveur injoignable : ${error.message}`,
+      });
+      return;
+    }
     setJobId(data.jobId);
     setJob(null);
     setTab("activity"); // jump straight to the live view

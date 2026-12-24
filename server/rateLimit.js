@@ -52,8 +52,10 @@ export async function beforeAction(kind = "click", detail = "") {
  * Between two DUMs (Python between_items_pause): 2–4 s after the first DUM,
  * and at most `maxItemsPerHour` DUMs per rolling hour (waits until the oldest
  * start leaves the 1 h window). Returns the pause applied (ms).
+ * `onHourlyWait(ms, max)` is called BEFORE an hourly-cap wait starts, so the
+ * caller can say why nothing is moving.
  */
-export async function betweenItems(label = "") {
+export async function betweenItems(label = "", onHourlyWait) {
   const c = config.pacing || {};
   if (!c.enabled) return 0;
   const now = Date.now();
@@ -62,7 +64,11 @@ export async function betweenItems(label = "") {
   if (state.itemStarted) {
     wait = rnd(c.betweenMinMs ?? 2000, c.betweenMaxMs ?? 4000);
     if (c.maxItemsPerHour > 0 && state.items.length >= c.maxItemsPerHour) {
-      wait = Math.max(wait, state.items[0] + 3600000 - now);
+      const capWait = state.items[0] + 3600000 - now;
+      if (capWait > wait) {
+        wait = capWait;
+        onHourlyWait?.(wait, c.maxItemsPerHour);
+      }
     }
     if (wait > 0) await sleep(wait);
   }
