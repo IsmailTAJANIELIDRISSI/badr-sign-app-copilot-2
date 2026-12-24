@@ -61,8 +61,10 @@ const toList = (value, fallback = []) => {
 // Test mode (machine without the BADR SIGNER button): every DUM is modified,
 // checked, VALIDATED for real and printed, but left unsigned. PDFs go to the
 // "... TEST SANS SIGNATURE" folder. No signed CSV, no READY/PROBLEM folder,
-// no email / WhatsApp. Off unless SKIP_SIGN=true.
-const skipSign = toBool(process.env.SKIP_SIGN, false);
+// no email / WhatsApp.
+// ON by default on the test-sans-signe branch, so a normal launch never signs.
+// SKIP_SIGN=false turns signing back on. Do NOT merge this default into main.
+const skipSign = toBool(process.env.SKIP_SIGN, true);
 
 export const config = {
   workspaceRoot,
