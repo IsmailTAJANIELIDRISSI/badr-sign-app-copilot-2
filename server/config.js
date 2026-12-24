@@ -203,6 +203,9 @@ export const config = {
     // wheel / native file chooser + anti-remnant script on every document.
     // false = keep the timing helpers above but use plain Playwright input.
     stealth: String(process.env.HUMAN_STEALTH ?? "true").toLowerCase() !== "false",
+    // Occasional typo + Backspace while typing text (never in password fields).
+    // Off by default, same as the Python app (human_stealth HS_TYPOS default off).
+    typos: String(process.env.HUMAN_TYPOS ?? "false").toLowerCase() === "true",
     // Small random pause before a click / after a step (ms).
     minActionMs: toInt(process.env.HUMAN_ACTION_MIN_MS, 350),
     maxActionMs: toInt(process.env.HUMAN_ACTION_MAX_MS, 1400),
