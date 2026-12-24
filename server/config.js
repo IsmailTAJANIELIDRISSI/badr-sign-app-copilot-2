@@ -213,4 +213,22 @@ export const config = {
     minThinkMs: toInt(process.env.HUMAN_THINK_MIN_MS, 1500),
     maxThinkMs: toInt(process.env.HUMAN_THINK_MAX_MS, 6000),
   },
+  // Rate caps — same values as the Python app's config/pacing.json
+  // (human_pacing.py before_action / between_items_pause): at most 40
+  // actions/min (average gap >= 1.5 s, jittered), at most 30 DUMs per rolling
+  // hour, a short thinking pause before each click + an occasional long pause,
+  // and 2–4 s between DUMs. PACING_* names mirror the Python overrides.
+  pacing: {
+    enabled: String(process.env.PACING_ENABLED ?? "true").toLowerCase() !== "false",
+    maxActionsPerMinute: toInt(process.env.PACING_MAX_ACTIONS_PER_MINUTE, 40),
+    maxItemsPerHour: toInt(process.env.PACING_MAX_ITEMS_PER_HOUR, 30),
+    thinkMinMs: toInt(process.env.PACING_THINK_MIN_MS, 100),
+    thinkMaxMs: toInt(process.env.PACING_THINK_MAX_MS, 250),
+    longEveryMin: toInt(process.env.PACING_LONG_EVERY_MIN, 40),
+    longEveryMax: toInt(process.env.PACING_LONG_EVERY_MAX, 60),
+    longMinMs: toInt(process.env.PACING_LONG_MIN_MS, 3000),
+    longMaxMs: toInt(process.env.PACING_LONG_MAX_MS, 6000),
+    betweenMinMs: toInt(process.env.PACING_BETWEEN_MIN_MS, 2000),
+    betweenMaxMs: toInt(process.env.PACING_BETWEEN_MAX_MS, 4000),
+  },
 };

@@ -3,6 +3,7 @@ import os from "os";
 import fs from "fs-extra";
 import { config } from "./config.js";
 import { humanPause, humanThink, humanType } from "./human.js";
+import { betweenItems } from "./rateLimit.js";
 import { clickHuman } from "./humanLayer.js";
 import { BADRConnection } from "./badrConnection.js";
 import {
@@ -554,6 +555,22 @@ const waitForNoBlockingOverlay = async (page, timeoutMs = 90000) => {
   return false;
 };
 
+/**
+ * Veil-wait before a normal click: no blocking overlay and no AJAX in flight
+ * (any frame). Used instead of the old force:true clicks (report gap 6).
+ */
+const waitVeilClear = async (page, timeoutMs = 15000) => {
+  await waitForNoBlockingOverlay(page, timeoutMs).catch(() => false);
+  const deadline = Date.now() + timeoutMs;
+  let clear = 0;
+  while (Date.now() < deadline) {
+    if (await framesBusy(page).catch(() => false)) clear = 0;
+    else if (++clear >= 2) return true;
+    await page.waitForTimeout(200);
+  }
+  return false;
+};
+
 // Spinner shown inside BADR's blockUI while an AJAX request is being processed.
 const BADR_BUSY_SPINNER_SELECTORS = [
   "#j_id_9:has-text('Traitement en cours')",
@@ -766,8 +783,14 @@ const clickImprimer = async (page) => {
     await unhideImprimerButton(page);
     const again = await firstVisible(page, IMPRIMER_CLICK_SELECTORS, 5000);
     if (again) {
-      await again.loc.click({ force: true, timeout: 20000 });
-      return true;
+      // No force click: wait for the veil to clear, then click normally.
+      await waitVeilClear(page, 15000);
+      try {
+        await clickHuman(again.loc, { timeout: 20000 });
+        return true;
+      } catch {
+        /* fall through to the JS click on the link's own handler */
+      }
     }
     return await page.evaluate(() => {
       const a = document.querySelector("#secure_imprimer");
@@ -2038,7 +2061,8 @@ const reprintBySerieRef = async (
 
   onLog("debug", "Reprint: clicking Services...");
   // The Services item is a collapsible sub-panel whose <a> has nested spans.
-  // Use force:true to bypass any interactability check, and a longer timeout.
+  // No force click: human click first; if it fails, wait for the veil to clear
+  // (waitVeilClear) and click normally again with a longer timeout.
   const servicesHit = await firstVisible(
     page,
     [
@@ -2055,7 +2079,9 @@ const reprintBySerieRef = async (
   try {
     await clickHuman(servicesHit.loc, { timeout: 8000 });
   } catch {
-    await servicesHit.loc.click({ force: true });
+    // No force click: wait for the veil to clear, then click normally.
+    await waitVeilClear(page, 15000);
+    await clickHuman(servicesHit.loc, { timeout: 15000 });
   }
   await page.waitForTimeout(1000);
 
@@ -2195,7 +2221,9 @@ const reprintBySerieRef = async (
         try {
           await clickHuman(chkBox, { timeout: 5000 });
         } catch {
-          await chkBox.click({ force: true });
+          // No force click: wait for the veil to clear, then click normally.
+          await waitVeilClear(page, 10000);
+          await clickHuman(chkBox, { timeout: 8000 });
         }
         await page.waitForTimeout(300);
       }
@@ -2641,6 +2669,17 @@ export const runSigningJob = async ({
         const thoughtMs = await humanThink(conn.page);
         if (thoughtMs > 1500) {
           emit("debug", `(paused ${(thoughtMs / 1000).toFixed(1)}s before DUM ${dum.dumNumber})`);
+        }
+        // 2–4 s between DUMs + at most 30 DUMs per rolling hour (Python
+        // between_items_pause — config/pacing.json max_items_per_hour = 30).
+        {
+          const betweenMs = await betweenItems(`DUM ${dum.dumNumber}`);
+          if (betweenMs >= 1500) {
+            emit(
+              "debug",
+              `(paused ${(betweenMs / 1000).toFixed(1)}s between DUMs — hourly cap / spacing)`,
+            );
+          }
         }
 
         try {

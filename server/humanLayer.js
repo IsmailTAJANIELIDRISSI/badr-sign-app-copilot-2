@@ -15,6 +15,16 @@
 import { config } from "./config.js";
 import { logger } from "./logger.js";
 import * as stealth from "./badrStealth.js";
+import { beforeAction } from "./rateLimit.js";
+
+const describeLocator = (loc) => {
+  try {
+    const s = String(loc);
+    return s.length > 120 ? s.slice(0, 120) : s;
+  } catch {
+    return "?";
+  }
+};
 
 const log = {
   debug: (msg, meta) => logger.debug(meta && typeof meta === "object" ? meta : {}, String(msg)),
@@ -91,6 +101,9 @@ export async function humanPerform(target, cls, method, args = []) {
  * @returns {Promise<"human"|"native">}
  */
 export async function clickHuman(locator, opts = {}) {
+  // Rate cap + action log (Python before_action): thinking pause + average gap
+  // >= 60 / maxActionsPerMinute (1.5 s at 40/min), one CSV row per click.
+  await beforeAction("click", describeLocator(locator));
   const r = await humanPerform(locator, "Locator", "click", [opts]);
   if (r && r.handled) return "human";
   await locator.click(opts);

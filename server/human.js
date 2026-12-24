@@ -9,6 +9,7 @@
 // so the old deterministic timing can be restored instantly if ever needed.
 import { config } from "./config.js";
 import { humanPerform } from "./humanLayer.js";
+import { logAction } from "./actionLog.js";
 
 /** Random integer in [min, max] (inclusive). */
 export const rand = (min, max) => {
@@ -49,6 +50,8 @@ export const humanThink = async (page) => {
  */
 export const humanType = async (locator, value) => {
   const text = String(value);
+  // Journal only (kind "type" is not counted as an action, like the Python app).
+  logAction("type", String(locator).slice(0, 80));
   if (!config.human.enabled) {
     await locator.fill("");
     await locator.fill(text);
