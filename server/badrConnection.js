@@ -470,59 +470,92 @@ export class BADRConnection {
     // Click Connexion and wait for the REAL outcome (home / session prompt /
     // error message) instead of a blind sleep.
     let outcome = await this.submitLogin();
-    for (let i = 0; i < 3 && outcome === "session"; i++) {
-      logger.info(
-        "BADR 'session active' prompt — clicking to disconnect the old session...",
-      );
-      // Bounded click: if the link is already detached (a previous click's AJAX
-      // landed), a plain Playwright click would wait the full 120 s default
-      // timeout here and crash the whole login.
-      await clickHuman(
-        this.page.locator("#connexionForm\\:sessionConnexionId"),
-        { timeout: 15000 },
-      ).catch(() => {});
-      // The prompt stays in the DOM until the PrimeFaces AJAX answer arrives.
-      // waitLoginOutcome() would read "session" on its very first poll and we'd
-      // click a detached link — wait for the prompt to actually go away instead.
-      outcome = await this.waitSessionPromptCleared(8000);
-      if (outcome === "session") {
-        // The prompt link is a multi-line <a href="#" onclick="PrimeFaces.ab(...)">:
-        // the mouse click can land between the text lines and do nothing (observed
-        // 21/12 01:06: 2 human clicks, prompt unchanged). The link's own onclick is
-        // the PrimeFaces AJAX call → a plain JS click logs straight into Accueil.
+    let dismissedOldSession = false;
+    // Outcome loop. It only re-enters for two bounded cases:
+    //   • "login" right after dismissing the old-session prompt → one retry;
+    //   • "rejected": F5 « Request Rejected » answered the login POST (the form
+    //     simply stays up) → sticky recovery (clear cookies + ONE reload) then
+    //     log in again — R15 / §13.1. recoverStickyRejection throws kind
+    //     "sticky" once config.f5.maxStickyRejections is spent, so this never
+    //     loops (no « re-login until it works »).
+    for (;;) {
+      for (let i = 0; i < 3 && outcome === "session"; i++) {
         logger.info(
-          "Prompt still shown after the mouse click — JS click on the session link",
+          "BADR 'session active' prompt — clicking to disconnect the old session...",
         );
-        await this.page
-          .evaluate(() => {
-            const a = document.getElementById("connexionForm:sessionConnexionId");
-            if (a) a.click();
-          })
-          .catch(() => {});
-        outcome = await this.waitSessionPromptCleared(20000);
+        // Bounded click: if the link is already detached (a previous click's AJAX
+        // landed), a plain Playwright click would wait the full 120 s default
+        // timeout here and crash the whole login.
+        await clickHuman(
+          this.page.locator("#connexionForm\\:sessionConnexionId"),
+          { timeout: 15000 },
+        ).catch(() => {});
+        // The prompt stays in the DOM until the PrimeFaces AJAX answer arrives.
+        // waitLoginOutcome() would read "session" on its very first poll and we'd
+        // click a detached link — wait for the prompt to actually go away instead.
+        outcome = await this.waitSessionPromptCleared(8000);
+        if (outcome === "session") {
+          // The prompt link is a multi-line <a href="#" onclick="PrimeFaces.ab(...)">:
+          // the mouse click can land between the text lines and do nothing (observed
+          // 21/12 01:06: 2 human clicks, prompt unchanged). The link's own onclick is
+          // the PrimeFaces AJAX call → a plain JS click logs straight into Accueil.
+          logger.info(
+            "Prompt still shown after the mouse click — JS click on the session link",
+          );
+          await this.page
+            .evaluate(() => {
+              const a = document.getElementById("connexionForm:sessionConnexionId");
+              if (a) a.click();
+            })
+            .catch(() => {});
+          outcome = await this.waitSessionPromptCleared(20000);
+        }
+        if (outcome === "login") dismissedOldSession = true;
       }
-    }
 
-    if (outcome === "login") {
-      // Old session dismissed → form shown again: try the login once more.
-      logger.info(
-        "Back on login form after dismissing the old session — retrying login once...",
-      );
-      outcome = await this.submitLogin();
+      if (outcome === "login" && dismissedOldSession) {
+        // Old session dismissed → form shown again: try the login once more.
+        dismissedOldSession = false; // one retry only
+        logger.info(
+          "Back on login form after dismissing the old session — retrying login once...",
+        );
+        outcome = await this.submitLogin();
+        continue;
+      }
+
+      if (outcome === "rejected") {
+        // F5 « Request Rejected » as the answer to the login POST (or the login
+        // page itself): the sticky ASM-cookie refusal — NOT an IP-level penalty
+        // (R15). Same recovery as everywhere else: clear the profile cookies +
+        // ONE reload of the login URL, then type the password again (§11.4 /
+        // §13.1). Budget: f5.maxStickyRejections (2) per run —
+        // recoverStickyRejection throws kind "sticky" once it is spent.
+        const supportId =
+          this.lastF5XhrInfo?.supportId || this.lastSupportId || "";
+        logger.warn(
+          { supportId: supportId || "?", n: this.stickyRejections + 1 },
+          "F5 « Request Rejected » as the answer to the login POST — sticky recovery (clear cookies + one reload), then login again",
+        );
+        const st = await this.recoverStickyRejection("login POST refusé par F5");
+        if (st === "home") {
+          outcome = "home";
+          break;
+        }
+        if (st === "session") {
+          // Old-session prompt still up after the reload → dismiss it below.
+          outcome = "session";
+          continue;
+        }
+        // st === "login": cookies cleared, the form is back → password again.
+        outcome = await this.submitLogin();
+        continue;
+      }
+
+      break;
     }
 
     if (outcome !== "home") {
       const msgs = await this.loginMessages();
-      if (outcome === "rejected") {
-        // The login POST / page was answered by an F5 refusal page.
-        throw new BadrF5Error(
-          `BADR login refused by F5 (support ID ${this.lastF5XhrInfo?.supportId || this.lastSupportId || "?"})`,
-          {
-            kind: "login",
-            supportId: this.lastF5XhrInfo?.supportId || this.lastSupportId || "",
-          },
-        );
-      }
       throw new Error(
         `BADR login failed (state=${outcome}${msgs.length ? `, message: ${msgs.join(" | ")}` : ""})`,
       );

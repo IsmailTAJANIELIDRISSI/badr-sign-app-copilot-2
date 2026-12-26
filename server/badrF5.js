@@ -102,9 +102,21 @@ export async function clearBlockState() {
 
 // The sticky login rejection is NOT a block: waiting does not help, the login
 // path clears the cookies instead (same exception as the Python guard).
+// Recognises every wording this app has written for it: the F5 page text
+// (« Request Rejected ») and the login-POST refusal thrown by navigateAndLogin
+// (« BADR login refused by F5 (support ID …) » — older builds wrote it without
+// running the cookie-clear recovery).
 export const isStickyLoginReason = (reason) => {
   const r = String(reason || "").toLowerCase();
-  return r.includes("request rejected") || r.includes("requested url was rejected");
+  return (
+    r.includes("request rejected") ||
+    r.includes("requested url was rejected") ||
+    r.includes("login refused by f5") ||
+    r.includes("login refusé par f5") ||
+    r.includes("login refusee par f5") ||
+    r.includes("refusé par f5") ||
+    r.includes("refusée par f5")
+  );
 };
 
 /**

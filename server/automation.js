@@ -2375,14 +2375,18 @@ export const runSigningJob = async ({
   try {
     await conn.connect();
   } catch (connectErr) {
-    // F5 doc failure mode 4: no HTTP answer at all (new TCP killed at TLS /
-    // fresh browser hangs) → network/IP-level block. Nothing in code helps:
-    // no reload, no Edge restart, no retry → record the cooldown so the next
+    // The 30-min cooldown (badr_block_state.json) is for the IP-LEVEL stops
+    // only (R16): F5 doc failure mode 4 (no HTTP answer at all — new TCP
+    // killed at TLS / fresh browser hangs) and the fuse (8 refusals with no
+    // DUM done). Nothing in code helps then → record the cooldown so the next
     // launch is refused until it expires (never hammer a penalised IP).
-    if (
-      isF5Error(connectErr) &&
-      ["ipblock", "login", "sticky"].includes(connectErr.kind)
-    ) {
+    //
+    // A sticky « Request Rejected » on the login POST (kind login/sticky — the
+    // form stayed up because F5 refused the XHR) is NOT an IP penalty (R15):
+    // navigateAndLogin already cleared the cookies + reloaded once, and
+    // waiting never helps it → never write a cooldown for it (writing one is
+    // what blocked the next start for 30 min on 26/12 21:15).
+    if (isF5Error(connectErr) && ["ipblock", "fuse"].includes(connectErr.kind)) {
       const cooldownMin = config.f5?.blockCooldownMin ?? 30;
       await writeBlockState({
         reason: connectErr.message,
@@ -2390,7 +2394,15 @@ export const runSigningJob = async ({
       }).catch(() => {});
       onLog(
         "error",
-        `⛔ F5 a bloqué le login (${connectErr.kind}) — refroidissement ${cooldownMin} min écrit dans badr_block_state.json. Ne pas relancer avant expiration.`,
+        `⛔ F5 ${connectErr.kind === "ipblock" ? "ne répond pas (blocage IP/TLS niveau réseau)" : "fuse déclenchée (trop de refus sans DUM signé)"} — refroidissement ${cooldownMin} min écrit dans badr_block_state.json. Ne pas relancer avant expiration.`,
+      );
+    } else if (
+      isF5Error(connectErr) &&
+      ["login", "sticky"].includes(connectErr.kind)
+    ) {
+      onLog(
+        "error",
+        `⛔ F5 « Request Rejected » au login (${connectErr.kind}) — rejet collant des cookies, pas un blocage IP : aucun refroidissement écrit.`,
       );
     }
     throw connectErr;
@@ -3040,12 +3052,10 @@ export const runSigningJob = async ({
             );
             results.push(result);
             f5Aborted = true;
-            if (
-              error.kind === "fuse" ||
-              error.kind === "sticky" ||
-              error.kind === "ipblock" ||
-              error.kind === "login"
-            ) {
+            // Cooldown ONLY for the IP-level stop (R16): fuse (8 refusals
+            // with no DUM done) or ipblock (no HTTP answer). Sticky / login /
+            // spent reconnect are not IP penalties — waiting never fixes them.
+            if (error.kind === "fuse" || error.kind === "ipblock") {
               await writeBlockState({
                 reason: error.message,
                 cooldownMin: config.f5?.blockCooldownMin ?? 30,
@@ -3119,8 +3129,8 @@ export const runSigningJob = async ({
       if (f5Aborted) {
         emit(
           "error",
-          `⛔ Job stopped: F5 kept refusing requests during LTA ${lta.ltaRef}. ` +
-            `Remaining LTAs were not started — badr_block_state.json holds the cooldown.`,
+          `⛔ Job stopped: F5 stopped the run during LTA ${lta.ltaRef} (fuse / IP block → cooldown written ; sticky rejection → no cooldown). ` +
+            `Remaining LTAs were not started.`,
         );
       }
       if (browserClosed || f5Aborted) break;
@@ -3429,8 +3439,8 @@ export const runSigningJob = async ({
     if (f5Aborted) {
       emit(
         "error",
-        `⛔ Job stopped: F5 kept refusing requests during LTA ${lta.ltaRef} (fuse / reconnect budget). ` +
-          `Remaining LTAs were not started — badr_block_state.json holds the cooldown.`,
+        `⛔ Job stopped: F5 stopped the run during LTA ${lta.ltaRef} (fuse / reconnect budget / sticky rejection). ` +
+          `Remaining LTAs were not started — a cooldown (badr_block_state.json) is written only after a fuse or an IP-level block.`,
       );
       break;
     }
