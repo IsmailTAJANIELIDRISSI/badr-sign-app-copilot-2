@@ -1145,13 +1145,26 @@ const fillDeclarationSearch = async (conn, dum, onLog) => {
       await ensureNoBadrInternalError(conn, onLog, "declaration load phase 3");
       // F5 refused the declaration load request (tiny Request Rejected page OR a
       // « Please enable JavaScript » challenge served to the AJAX POST): the
-      // form will never render — stop waiting now instead of 120 s.
+      // form will never render. Spec §11.2: a challenge / rejected answer to an
+      // AJAX call ABORTS the DUM immediately (no retry on the same DOM) — throw
+      // a BadrF5Error so the attempt loop backs off, returns to Accueil (cookie
+      // clear + one reload on sticky) and retries cleanly. Previously this only
+      // logged + broke, letting checkShipper burn ~2 min 20 s on the refusal
+      // page and fail with a misleading « Shipper mismatch ».
       if (typeof conn.f5Since === "function" && conn.f5Since(loadStart)) {
+        const supportId =
+          conn.f5LastInfo?.supportId || conn.lastSupportId || "";
+        const kind = conn.f5ChallengeSince?.(loadStart)
+          ? "challenge"
+          : "rejected";
         onLog(
           "warn",
-          "⚠ F5 refused the declaration load request — stopping the wait (will reload and retry)",
+          `⚠ F5 refused the declaration load request (${kind}, support ID ${supportId || "?"}) — aborting this DUM attempt to reload and retry`,
         );
-        break;
+        throw new BadrF5Error(
+          `F5 refused the declaration load request (support ID ${supportId || "?"})`,
+          { kind, supportId },
+        );
       }
       const hit = await firstPresent(page, DECLARATION_LOADED_SELECTORS);
       if (hit) {
@@ -1222,6 +1235,20 @@ const checkShipper = async (conn, expectedShipper, onLog) => {
 
   onLog("debug", "Checking shipper name...", { expected: expectedShipper });
 
+  // F5 refusal watcher: if a « Request Rejected » / JS challenge lands while we
+  // poll for the shipper field (e.g. the tab-switch AJAX is refused), abort
+  // immediately instead of looping 6 × ~23 s on a page that will never render.
+  const f5Since = Date.now();
+  const throwIfF5 = () => {
+    if (typeof conn.f5Since !== "function" || !conn.f5Since(f5Since)) return;
+    const supportId = conn.f5LastInfo?.supportId || conn.lastSupportId || "";
+    const kind = conn.f5ChallengeSince?.(f5Since) ? "challenge" : "rejected";
+    throw new BadrF5Error(
+      `F5 refused the shipper check request (support ID ${supportId || "?"})`,
+      { kind, supportId },
+    );
+  };
+
   if (!normalize(expectedShipper)) {
     onLog("debug", "✓ No shipper to validate (empty expected value)");
     return { ok: true, actual: "", expected: "" };
@@ -1236,6 +1263,7 @@ const checkShipper = async (conn, expectedShipper, onLog) => {
   ];
 
   for (let attempt = 1; attempt <= 6; attempt++) {
+    throwIfF5();
     await openEnteteTab(page);
     hit = await firstVisible(page, shipperSelectors, 1000);
     if (!hit) {
@@ -1243,9 +1271,12 @@ const checkShipper = async (conn, expectedShipper, onLog) => {
     }
     if (hit) break;
 
+    // Tab switch refused by F5 → stop now (BadrF5Error → backoff + Accueil).
+    throwIfF5();
+
     onLog(
       "debug",
-      `Shipper field not found yet (attempt ${attempt}/4), retrying...`,
+      `Shipper field not found yet (attempt ${attempt}/6), retrying...`,
     );
     await page.waitForTimeout(700);
   }
@@ -1258,6 +1289,7 @@ const checkShipper = async (conn, expectedShipper, onLog) => {
   const actual = await hit.loc.inputValue().catch(async () => {
     return hit.loc.evaluate((el) => el.value || el.getAttribute("value") || "");
   });
+  throwIfF5();
 
   // Respect the BADR field's maxlength: truncate expectedShipper to the limit
   // the browser enforces so comparisons and fills stay consistent.

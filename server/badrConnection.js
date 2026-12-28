@@ -53,8 +53,9 @@ export class BADRConnection {
     // Reconnects (logins) done AFTER the initial login — the Python app allows
     // ONE per run (ensure_badr_session: a 2nd session expiry stops the run).
     this.reloginCount = 0;
-    // Sticky « Request Rejected » recoveries done this run (clear cookies + ONE
-    // reload each). Capped: a second rejection after the cookie clear = stop.
+    // Sticky « Request Rejected » recoveries done since the last progress
+    // (DUM signed / login OK) — reset by noteProgress() just like the fuse.
+    // Capped: a rejection that persists after the cookie clear = stop.
     this.stickyRejections = 0;
   }
 
@@ -345,10 +346,16 @@ export class BADRConnection {
     }
   }
 
-  /** Progress (DUM signed / login OK): resets the fuse counter + cooldown file. */
+  /**
+   * Progress (DUM signed / login OK): resets the fuse counter, the sticky
+   * recovery budget and the cooldown file. A run that just signed a DUM or
+   * logged in has proven the profile is healthy — the 2 sticky recoveries
+   * (clear cookies + ONE reload) must be available again for the next window.
+   */
   async noteProgress() {
     this.f5RefusalsSinceProgress = 0;
     this.f5FuseAt = 0;
+    this.stickyRejections = 0;
     await clearBlockState().catch(() => {});
   }
 
@@ -528,8 +535,9 @@ export class BADRConnection {
         // page itself): the sticky ASM-cookie refusal — NOT an IP-level penalty
         // (R15). Same recovery as everywhere else: clear the profile cookies +
         // ONE reload of the login URL, then type the password again (§11.4 /
-        // §13.1). Budget: f5.maxStickyRejections (2) per run —
-        // recoverStickyRejection throws kind "sticky" once it is spent.
+        // §13.1). Budget: f5.maxStickyRejections (2) per progress window
+        // (reset by noteProgress) — recoverStickyRejection throws kind
+        // "sticky" once it is spent.
         const supportId =
           this.lastF5XhrInfo?.supportId || this.lastSupportId || "";
         logger.warn(
@@ -734,6 +742,9 @@ export class BADRConnection {
    * the login URL (F5 doc §10.3). A refusal page is NOT a lost session: this
    * never touches the reconnect budget and never loops — a refusal that persists
    * after the cookie clear throws kind "sticky" and stops the run.
+   * Budget: f5.maxStickyRejections (2) per PROGRESS WINDOW — noteProgress()
+   * resets the counter after every signed DUM / successful login, so 15 DUMs
+   * signed earlier in the run cannot exhaust the budget of DUM 16.
    * Returns the state reached after the reload: "login" | "home" | "session".
    */
   async recoverStickyRejection(reason) {
@@ -743,7 +754,7 @@ export class BADRConnection {
     const supportId = this.lastSupportId || this.lastF5XhrInfo?.supportId || "";
     if (this.stickyRejections > max) {
       throw new BadrF5Error(
-        `F5 « Request Rejected » répété (${this.stickyRejections}e fois dans ce run, support ID ${supportId || "?"}) → arrêt`,
+        `F5 « Request Rejected » répété (${this.stickyRejections}e fois depuis la dernière progression, support ID ${supportId || "?"}) → arrêt`,
         { kind: "sticky", supportId },
       );
     }
