@@ -57,6 +57,9 @@ export class BADRConnection {
     // (DUM signed / login OK) — reset by noteProgress() just like the fuse.
     // Capped: a rejection that persists after the cookie clear = stop.
     this.stickyRejections = 0;
+    // Optional UI sink (level, message) wired by runSigningJob: pino keeps the
+    // server log, while the job log shows the cookie-clear recovery steps.
+    this.f5UiLog = null;
   }
 
   /**
@@ -762,6 +765,12 @@ export class BADRConnection {
       { reason, n: this.stickyRejections, max, supportId: supportId || "?" },
       "F5 « Request Rejected » — clearing the profile cookies + ONE reload of the login URL (sticky recovery)",
     );
+    try {
+      this.f5UiLog?.(
+        "warn",
+        `F5 sticky recovery ${this.stickyRejections}/${max} (${reason}) — clearing profile cookies + one login reload (support ID ${supportId || "?"})`,
+      );
+    } catch {}
     await this.clearProfileCookies();
     await this.page.waitForTimeout(800);
     await this.gotoLoginPage(); // BadrF5Error kind ipblock propagates as-is
@@ -788,7 +797,35 @@ export class BADRConnection {
       { state: st, n: this.stickyRejections },
       "✓ Sticky F5 rejection cleared (cookies cleared + one reload)",
     );
+    try {
+      this.f5UiLog?.(
+        "info",
+        `✓ F5 sticky recovery ${this.stickyRejections}/${max}: cookie clear + reload reached ${st}`,
+      );
+    } catch {}
     return st;
+  }
+
+  /**
+   * Recover Accueil after a cookie-sticky F5 « Request Rejected »: clear the
+   * ASM cookies, reload the login URL once, then log in again. Unlike a lost
+   * session this never consumes the reconnect budget (R15 / §11.4 / §13.1).
+   */
+  async recoverStickyAccueil(reason) {
+    const st = await this.recoverStickyRejection(reason);
+    if (st === "login" || st === "session") {
+      await this.navigateAndLogin({ atLoginPage: true });
+    }
+    const after = await screenInfo(this.page);
+    if (after.shell === "home") {
+      if (!after.onAccueil) await recoverHome(this.page).catch(() => false);
+      logger.info("✓ Back on BADR Accueil (sticky rejection cleared)");
+      return;
+    }
+    throw new BadrF5Error(
+      `Impossible de revenir sur l'Accueil BADR après effacement des cookies (état=${await this.loginPageState()}, support ID ${this.lastSupportId || "?"})`,
+      { kind: "sticky", supportId: this.lastSupportId || "" },
+    );
   }
 
   /**
@@ -803,8 +840,18 @@ export class BADRConnection {
    *     (sticky recovery — NOT a reconnect);
    *   • session really lost (login / session prompt) → the single reconnect.
    */
-  async navigateToAccueil() {
+  async navigateToAccueil(opts = {}) {
     this.throwIfFuse();
+    // The caller already saw F5 refuse a BADR AJAX request with « Request
+    // Rejected ». That refusal is sticky on the ASM cookies: an Accueil click
+    // or plain reload cannot clear it and only adds a refused request. Go
+    // straight to cookie-clear + one login reload (spec §11.2/§11.4).
+    if (opts.f5Rejected) {
+      await this.recoverStickyAccueil(
+        opts.reason || "Accueil demandé (F5 Request Rejected)",
+      );
+      return;
+    }
     // The shell (#iframeMenu + h3 menu) is ALWAYS hab_index while logged in —
     // the working screen lives in the iframeMenu iframe. "On Accueil" therefore
     // means shell home AND content iframe clear (screenInfo().onAccueil), never
@@ -881,20 +928,8 @@ export class BADRConnection {
     if (info.shell === "rejected") {
       // Sticky F5 refusal: clear cookies + ONE reload of the login URL, then a
       // normal login (atLoginPage → no second goto). Never the reconnect budget.
-      const st = await this.recoverStickyRejection("Accueil demandé");
-      if (st === "login" || st === "session") {
-        await this.navigateAndLogin({ atLoginPage: true });
-      }
-      const after = await screenInfo(this.page);
-      if (after.shell === "home") {
-        if (!after.onAccueil) await recoverHome(this.page).catch(() => false);
-        logger.info("✓ Back on BADR Accueil (sticky rejection cleared)");
-        return;
-      }
-      throw new BadrF5Error(
-        `Impossible de revenir sur l'Accueil BADR après effacement des cookies (état=${await this.loginPageState()}, support ID ${this.lastSupportId || "?"})`,
-        { kind: "sticky", supportId: this.lastSupportId || "" },
-      );
+      await this.recoverStickyAccueil("Accueil demandé");
+      return;
     }
 
     if (info.shell === "login" || info.shell === "session") {
