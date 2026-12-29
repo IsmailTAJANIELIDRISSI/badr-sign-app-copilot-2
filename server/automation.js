@@ -446,9 +446,37 @@ const recoverFromBadrInternalError = async (conn, onLog) => {
  * document), then the caller resumes from the checkpoint — the DUM retry
  * re-opens « Modifier une déclaration » and re-enters the same série.
  */
-const recoverHomeAfterF5 = async (conn, onLog) => {
+const recoverHomeAfterF5 = async (conn, onLog, f5Kind = "") => {
   const page = conn.page;
   if (!page || page.isClosed()) return false;
+
+  // « Request Rejected » on a BADR AJAX call is sticky on the ASM cookies:
+  // an Accueil click and/or plain reload cannot clear it and only adds another
+  // refused document request (observed 14:29 — the reload itself came back
+  // rejected, then the login flow had to do the cookie clear anyway). Go
+  // straight to the cookie-clear + one login reload path. The JS-challenge
+  // flavour is different: it still needs a plain reload to run the TSPD script.
+  if (f5Kind === "rejected") {
+    const supportId =
+      conn.f5LastInfo?.supportId || conn.lastSupportId || "";
+    onLog(
+      "warn",
+      `F5 recovery: Request Rejected is cookie-sticky (support ID ${supportId || "?"}) — skipping Accueil/plain reload; clearing profile cookies + one login reload...`,
+    );
+    await conn.navigateToAccueil({
+      f5Rejected: true,
+      reason: "declaration load refused by F5",
+    });
+    const home = (await conn.loginPageState()) === "home";
+    if (home) {
+      onLog(
+        "info",
+        "✓ F5 recovery — back on BADR Accueil after cookie-clear + login",
+      );
+    }
+    return home;
+  }
+
   onLog("warn", "F5 recovery: returning to Accueil (Accueil button → one reload)...");
   let ok = false;
   try {
@@ -2399,6 +2427,9 @@ export const runSigningJob = async ({
   onLog,
 }) => {
   const conn = new BADRConnection();
+  // Surface cookie-clear recovery steps in the UI/job log (pino alone was
+  // invisible in the signing-PC log, which made a compliant stop look opaque).
+  if (typeof onLog === "function") conn.f5UiLog = onLog;
   // Startup guard (badr_block_state.json, written when the F5 fuse tripped):
   // while the IP cooldown has not expired, refuse to start — hammering a
   // penalised IP only extends the block (Python startup_guard).
@@ -2924,6 +2955,11 @@ export const runSigningJob = async ({
               const f5Hit =
                 isF5Error(attemptError) ||
                 (typeof conn.f5Since === "function" && conn.f5Since(attemptStart));
+              const f5Kind = f5Hit
+                ? isF5Error(attemptError)
+                  ? attemptError.kind
+                  : conn.f5LastInfo?.kind || ""
+                : "";
 
               // BADR slow / overloaded — only safe to redo while nothing was
               // sent to the signature yet. Same restriction for an F5 refusal.
@@ -2984,7 +3020,7 @@ export const runSigningJob = async ({
                   // F5: Accueil button → ONE reload (the TSPD script runs) →
                   // menu back. Other errors: plain reload (previous behaviour).
                   recoveredAtAccueil = f5Retry
-                    ? await recoverHomeAfterF5(conn, emit)
+                    ? await recoverHomeAfterF5(conn, emit, f5Kind)
                     : await recoverFromBadrInternalError(conn, emit);
                 } catch (recoverErr) {
                   if (isBrowserClosedError(recoverErr)) throw recoverErr;
@@ -3434,4 +3470,5 @@ export {
   checkRequiredDocuments,
   checkPreapLot,
   clickSecondValidate,
+  recoverHomeAfterF5,
 };
