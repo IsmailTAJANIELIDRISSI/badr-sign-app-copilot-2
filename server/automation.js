@@ -16,6 +16,7 @@ import {
 import {
   BadrF5Error,
   isF5Error,
+  isBlockedError,
   recoverHome,
   screenInfo,
   assertNotBlocked,
@@ -25,8 +26,10 @@ import {
   sendLtaReadyEmail,
   sendWhatsApp,
   notifyLtaFailure,
+  notifyF5Event,
   setActiveConnection,
   setCurrentLta,
+  setCurrentDum,
   clearCurrentLta,
   resetFailureNotifications,
 } from "./notifications.js";
@@ -449,6 +452,24 @@ const recoverFromBadrInternalError = async (conn, onLog) => {
 const recoverHomeAfterF5 = async (conn, onLog, f5Kind = "") => {
   const page = conn.page;
   if (!page || page.isClosed()) return false;
+  const supportId = conn.f5LastInfo?.supportId || conn.lastSupportId || "";
+  // Only the non-sticky flavours (JS challenge) notify here: the sticky path
+  // below goes through navigateToAccueil → recoverStickyAccueil, which already
+  // emails its own recovery outcome (no duplicate emails).
+  const notifyChallengeRecovery = (outcome, extra = {}) =>
+    notifyF5Event(
+      {
+        phase: "recovery",
+        action: "accueil-after-f5",
+        outcome,
+        kind: f5Kind || conn.f5LastInfo?.kind || "challenge",
+        supportId,
+        stage: "récupération après refus F5 sur un DUM",
+        stop: outcome === "failed",
+        ...extra,
+      },
+      onLog,
+    );
 
   // « Request Rejected » on a BADR AJAX call is sticky on the ASM cookies:
   // an Accueil click and/or plain reload cannot clear it and only adds another
@@ -490,6 +511,7 @@ const recoverHomeAfterF5 = async (conn, onLog, f5Kind = "") => {
       "info",
       `✓ F5 recovery — back on BADR Accueil (${si ? `shell=${si.shell}, content clear=${si.onAccueil}` : "menu visible"})`,
     );
+    notifyChallengeRecovery("success");
     return true;
   }
   // Reload did not restore the menu (sticky rejection or session lost): go
@@ -498,8 +520,15 @@ const recoverHomeAfterF5 = async (conn, onLog, f5Kind = "") => {
     "warn",
     "F5 recovery: reload did not restore Accueil — login flow (reconnect budget applies)",
   );
-  await conn.navigateToAccueil();
-  return (await conn.loginPageState()) === "home";
+  try {
+    await conn.navigateToAccueil();
+    const home = (await conn.loginPageState()) === "home";
+    notifyChallengeRecovery(home ? "success" : "failed", home ? {} : { state: "not home" });
+    return home;
+  } catch (err) {
+    notifyChallengeRecovery("failed", { error: err?.message || String(err) });
+    throw err;
+  }
 };
 
 const clickFirst = async (page, selectors, timeout = 1500) => {
@@ -2433,7 +2462,25 @@ export const runSigningJob = async ({
   // Startup guard (badr_block_state.json, written when the F5 fuse tripped):
   // while the IP cooldown has not expired, refuse to start — hammering a
   // penalised IP only extends the block (Python startup_guard).
-  await assertNotBlocked(onLog);
+  try {
+    await assertNotBlocked(onLog);
+  } catch (blockedErr) {
+    // F5 alert: a start refused by the active cooldown is an F5 consequence the
+    // team must see too.
+    if (isBlockedError(blockedErr)) {
+      notifyF5Event(
+        {
+          phase: "stop",
+          kind: "cooldown",
+          stage: "démarrage (badr_block_state.json)",
+          error: blockedErr.message,
+          stop: true,
+        },
+        onLog,
+      );
+    }
+    throw blockedErr;
+  }
   try {
     await conn.connect();
   } catch (connectErr) {
@@ -2465,6 +2512,22 @@ export const runSigningJob = async ({
       onLog(
         "error",
         `⛔ F5 « Request Rejected » au login (${connectErr.kind}) — rejet collant des cookies, pas un blocage IP : aucun refroidissement écrit.`,
+      );
+    }
+    // Every F5 failure at connect/login is emailed (ipblock has no wire
+    // detection event, so this stop email is the only alert for it).
+    if (isF5Error(connectErr)) {
+      notifyF5Event(
+        {
+          phase: "stop",
+          kind: connectErr.kind,
+          supportId: connectErr.supportId || "",
+          stage: "connexion / login initial",
+          error: connectErr.message,
+          cooldownWritten: ["ipblock", "fuse"].includes(connectErr.kind),
+          stop: true,
+        },
+        onLog,
       );
     }
     throw connectErr;
@@ -2531,6 +2594,9 @@ export const runSigningJob = async ({
         chronoTimers.get(lta.ltaRef)?.markProgress();
       }
     };
+    // Route the connection's F5 log lines (recovery steps, alert email
+    // results) into this LTA's log + the UI job log too.
+    conn.f5UiLog = emit;
 
     emit("info", `Processing LTA ${lta.ltaRef}`, {
       ltaFile: lta.fileName,
@@ -2778,6 +2844,9 @@ export const runSigningJob = async ({
           // the LTA for too long.
           const maxInternalErrorRetries = pass === 1 ? 3 : 2;
           let done = false;
+          // Start of the whole DUM (all attempts): lets the success block tell
+          // whether this DUM needed an F5 recovery (then a "recovered OK" email).
+          const dumStart = Date.now();
 
           for (let attempt = 1; attempt <= maxInternalErrorRetries; attempt++) {
             // Start of the F5 observation window for this attempt: any F5 refusal
@@ -2785,6 +2854,8 @@ export const runSigningJob = async ({
             // caused by THIS attempt (see server/badrF5.js). Declared BEFORE the
             // try so the catch block can read it.
             const attemptStart = Date.now();
+            // Context for the F5 alert emails (LTA + DUM + attempt).
+            setCurrentDum(dum.dumNumber, attempt);
             try {
               emit(
                 "info",
@@ -2930,6 +3001,25 @@ export const runSigningJob = async ({
               );
               // Progress: reset the F5 fuse counter and clear any cooldown file.
               await conn.noteProgress().catch(() => {});
+              // If this DUM hit an F5 refusal and was recovered + signed, tell
+              // the team the remedy worked (closes the detection → recovery loop).
+              if (typeof conn.f5Since === "function" && conn.f5Since(dumStart)) {
+                notifyF5Event(
+                  {
+                    phase: "recovery",
+                    action: "dum",
+                    outcome: "success",
+                    kind: conn.f5LastInfo?.kind || "rejected",
+                    supportId:
+                      conn.f5LastInfo?.supportId || conn.lastSupportId || "",
+                    ltaRef: lta.ltaRef,
+                    dumNumber: dum.dumNumber,
+                    attempt,
+                    message: `DUM ${dum.dumNumber} signé avec succès après récupération F5 (tentative ${attempt})`,
+                  },
+                  emit,
+                );
+              }
               done = true;
               break;
             } catch (attemptError) {
@@ -3084,12 +3174,35 @@ export const runSigningJob = async ({
             // Cooldown ONLY for the IP-level stop (R16): fuse (8 refusals
             // with no DUM done) or ipblock (no HTTP answer). Sticky / login /
             // spent reconnect are not IP penalties — waiting never fixes them.
-            if (error.kind === "fuse" || error.kind === "ipblock") {
+            const cooldownWritten =
+              error.kind === "fuse" || error.kind === "ipblock";
+            if (cooldownWritten) {
               await writeBlockState({
                 reason: error.message,
                 cooldownMin: config.f5?.blockCooldownMin ?? 30,
               }).catch(() => {});
             }
+            // Email the team: the run is stopping because of F5 (the detection
+            // and recovery-failure emails may already have been sent; this one
+            // states the final consequence + cooldown).
+            notifyF5Event(
+              {
+                phase: "stop",
+                kind: error.kind,
+                supportId:
+                  error.supportId ||
+                  conn.f5LastInfo?.supportId ||
+                  conn.lastSupportId ||
+                  "",
+                error: error.message,
+                ltaRef: lta.ltaRef,
+                dumNumber: dum.dumNumber,
+                stage: "traitement DUM",
+                cooldownWritten,
+                stop: true,
+              },
+              emit,
+            );
             break;
           }
 

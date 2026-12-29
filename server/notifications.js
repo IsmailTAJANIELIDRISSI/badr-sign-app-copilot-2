@@ -1,4 +1,5 @@
 import path from "path";
+import os from "os";
 import fs from "fs-extra";
 import { config } from "./config.js";
 
@@ -19,20 +20,7 @@ let _transporter = null;
  * Returns null when email is disabled, credentials are missing, or nodemailer
  * is not installed.
  */
-const getTransporter = async (onLog = noopLog) => {
-  if (!config.email.enabled) return null;
-  if (!config.email.host || !config.email.user || !config.email.pass) {
-    onLog("warn", "Email enabled but EMAIL_HOST/EMAIL_USER/EMAIL_PASS incomplete — skipping email");
-    return null;
-  }
-  // Recipients come only from .env — refuse to send to nobody, and say so.
-  if (!config.email.to.length) {
-    onLog(
-      "warn",
-      "Email enabled but EMAIL_TO is empty — set EMAIL_TO in .env (see .env.example). Skipping email.",
-    );
-    return null;
-  }
+const buildTransporter = async (onLog = noopLog) => {
   if (_transporter) return _transporter;
 
   let nodemailer;
@@ -53,6 +41,23 @@ const getTransporter = async (onLog = noopLog) => {
     auth: { user: config.email.user, pass: config.email.pass },
   });
   return _transporter;
+};
+
+const getTransporter = async (onLog = noopLog) => {
+  if (!config.email.enabled) return null;
+  if (!config.email.host || !config.email.user || !config.email.pass) {
+    onLog("warn", "Email enabled but EMAIL_HOST/EMAIL_USER/EMAIL_PASS incomplete — skipping email");
+    return null;
+  }
+  // Recipients come only from .env — refuse to send to nobody, and say so.
+  if (!config.email.to.length) {
+    onLog(
+      "warn",
+      "Email enabled but EMAIL_TO is empty — set EMAIL_TO in .env (see .env.example). Skipping email.",
+    );
+    return null;
+  }
+  return buildTransporter(onLog);
 };
 
 const MB = 1024 * 1024;
@@ -192,13 +197,25 @@ const _failureNotified = new Set();
 export const setActiveConnection = (conn) => {
   _activeConn = conn;
 };
+// The DUM currently being processed (set per attempt by runSigningJob) — F5
+// alert emails show the LTA + DUM + attempt they happened on.
+let _currentDum = null;
 export const setCurrentLta = (ltaRef, dumCount) => {
   _currentLta = ltaRef ? { ltaRef, dumCount } : null;
+  _currentDum = null;
 };
 export const clearCurrentLta = () => {
   _currentLta = null;
+  _currentDum = null;
 };
 export const getCurrentLta = () => _currentLta;
+export const setCurrentDum = (dumNumber, attempt = 1) => {
+  _currentDum = dumNumber ? { dumNumber, attempt } : null;
+};
+export const clearCurrentDum = () => {
+  _currentDum = null;
+};
+export const getCurrentDum = () => _currentDum;
 export const resetFailureNotifications = () => {
   _failureNotified.clear();
 };
@@ -437,5 +454,252 @@ export const sendWhatsApp = async (message, onLog = noopLog) => {
   } catch (err) {
     onLog("error", `📱 WhatsApp FAILED: ${err.message}`);
     return false;
+  }
+};
+
+// ── F5 BIG-IP ASM alerts ─────────────────────────────────────────────────────
+// Most F5 « Request Rejected » / JS-challenge pages are recovered silently by
+// the automation (cookies + reload, TSPD reload, back to Accueil). The team
+// must know about EVERY refusal, EVERY automatic recovery outcome, the fuse
+// and every F5 stop — so these alerts are INDEPENDENT of EMAIL_ENABLED /
+// EMAIL_TO and always go to config.f5Alerts.to (the fixed on-call list =
+// ismail.tajani@medafrica-log.com + medafrica.logistics.express@gmail.com).
+let _f5AlertChain = Promise.resolve();
+const _f5DetectionSeen = new Map();
+
+const F5_KIND_LABELS = {
+  rejected: "Request Rejected",
+  challenge: "JS challenge (Please enable JavaScript)",
+  sticky: "Request Rejected persistant (sticky)",
+  login: "Login refusé par F5",
+  fuse: "Fuse F5",
+  ipblock: "Blocage IP / aucune réponse HTTP",
+  session: "Session BADR / reconnexion",
+  cooldown: "Cooldown actif (badr_block_state.json)",
+};
+
+const F5_ACTION_LABELS = {
+  sticky: "effacement des cookies + 1 reload (page login)",
+  "login-page-clear": "effacement des cookies + 1 reload (ouverture login)",
+  "challenge-reload": "reload TSPD (challenge JS)",
+  "accueil-after-f5": "retour Accueil après refus F5",
+  dum: "DUM terminé après récupération F5",
+  "login-after-f5": "login réussi après récupération F5",
+  "dum-retry": "retry du DUM après F5",
+};
+
+/** Build the subject + plain-text body of an F5 alert. Pure (test-friendly). */
+export const buildF5AlertEmail = (event = {}) => {
+  const e = event || {};
+  const when = e.at ? new Date(e.at) : new Date();
+  const kindLabel = F5_KIND_LABELS[e.kind] || e.kind || "F5";
+  const actionLabel = F5_ACTION_LABELS[e.action] || e.action || "";
+  const where = [
+    e.ltaRef ? `LTA ${e.ltaRef}` : "",
+    e.dumNumber != null ? `DUM ${e.dumNumber}` : "",
+  ]
+    .filter(Boolean)
+    .join(" / ");
+  const sidLabel = `support ID ${e.supportId || "?"}`;
+
+  let tag;
+  let phaseLabel;
+  let consequence = "";
+  if (e.phase === "detection") {
+    phaseLabel = "DÉTECTION F5";
+    tag = `⚠ DÉTECTION ${kindLabel}`;
+    consequence =
+      "Le script va tenter la récupération automatique (cookies + reload / reload TSPD) et poursuivre le run.";
+  } else if (e.phase === "recovery") {
+    const failed = e.outcome === "failed";
+    phaseLabel = failed ? "RÉCUPÉRATION F5 ÉCHOUÉE" : "RÉCUPÉRATION F5 OK";
+    tag = `${failed ? "⛔ ÉCHEC RÉCUPÉRATION" : "✓ RÉCUPÉRATION OK"}${
+      actionLabel ? ` — ${actionLabel}` : ""
+    }`;
+    consequence = failed
+      ? e.stop
+        ? "La récupération automatique a échoué → le run est ARRÊTÉ."
+        : "La récupération automatique a échoué — le script poursuit sa gestion d'erreur (voir logs)."
+      : "Récupération automatique réussie — le script continue sans intervention.";
+  } else if (e.phase === "fuse") {
+    phaseLabel = "FUSE F5";
+    tag = `⛔ FUSE ${e.sinceProgress ?? "?"}/${e.fuseLimit ?? "?"} refus sans progression`;
+    consequence =
+      "Trop de refus F5 sans DUM signé : la fuse arrête le run (pas de martèlement de l'IP).";
+  } else if (e.phase === "stop") {
+    phaseLabel = "ARRÊT DU RUN (F5)";
+    tag = `⛔ ARRÊT DU RUN — ${kindLabel}`;
+    consequence = e.cooldownWritten
+      ? "RUN ARRÊTÉ — cooldown écrit dans badr_block_state.json ; ne pas relancer avant expiration."
+      : "RUN ARRÊTÉ — les LTAs restants ne seront pas traités.";
+  } else if (e.phase === "test") {
+    phaseLabel = "TEST DES ALERTES F5";
+    tag = "TEST — alertes F5 opérationnelles";
+    consequence = "Email de test : les alertes F5 sont correctement configurées.";
+  } else {
+    phaseLabel = "ÉVÉNEMENT F5";
+    tag = kindLabel;
+  }
+
+  let subject = `[BADR F5] ${tag} — ${sidLabel}`;
+  if (where) subject += ` — ${where}`;
+  if (subject.length > 200) subject = `${subject.slice(0, 197)}...`;
+
+  const lines = [];
+  lines.push(`Événement   : ${phaseLabel}`);
+  lines.push(`Heure       : ${when.toLocaleString("fr-FR")} (${when.toISOString()})`);
+  lines.push(`Poste       : ${e.host || os.hostname()}`);
+  if (e.kind) lines.push(`Type        : ${kindLabel} (kind=${e.kind})`);
+  if (e.supportId) lines.push(`Support ID  : ${e.supportId}`);
+  if (e.url) lines.push(`URL         : ${e.url}`);
+  if (e.source) lines.push(`Source JSF  : ${e.source}`);
+  if (e.ltaRef)
+    lines.push(
+      `LTA         : ${e.ltaRef}${e.dumCount != null ? ` (${e.dumCount} DUM)` : ""}`,
+    );
+  if (e.dumNumber != null)
+    lines.push(
+      `DUM         : ${e.dumNumber}${e.attempt != null ? ` (tentative ${e.attempt})` : ""}`,
+    );
+  if (e.stage) lines.push(`Étape       : ${e.stage}`);
+  if (e.action) lines.push(`Remède      : ${actionLabel || e.action}`);
+  if (e.outcome)
+    lines.push(
+      `Résultat    : ${
+        e.outcome === "success"
+          ? "OK (success)"
+          : e.outcome === "failed"
+            ? "ÉCHEC (failed)"
+            : e.outcome
+      }`,
+    );
+  if (e.state) lines.push(`État page   : ${e.state}`);
+  if (e.reason) lines.push(`Motif       : ${e.reason}`);
+  if (e.error) lines.push(`Erreur      : ${String(e.error).split("\n")[0]}`);
+  if (e.message) lines.push(`Détail      : ${e.message}`);
+  const counts = [];
+  if (e.sinceProgress != null)
+    counts.push(
+      `refus F5 depuis dernière progression = ${e.sinceProgress}${
+        e.fuseLimit != null ? `/${e.fuseLimit}` : ""
+      }`,
+    );
+  if (e.stickyAttempts != null)
+    counts.push(
+      `récupérations sticky = ${e.stickyAttempts}${
+        e.stickyMax != null ? `/${e.stickyMax}` : ""
+      }`,
+    );
+  if (e.relogins != null)
+    counts.push(
+      `reconnexions = ${e.relogins}${
+        e.maxRelogins != null ? `/${e.maxRelogins}` : ""
+      }`,
+    );
+  if (e.totalRefusals != null) counts.push(`refus F5 totaux du run = ${e.totalRefusals}`);
+  if (counts.length) lines.push(`Compteurs   : ${counts.join(" | ")}`);
+  lines.push(`Suite       : ${consequence}`);
+  return { subject, text: `${lines.join("\n")}\n` };
+};
+
+const getF5AlertTransporter = async (onLog = noopLog) => {
+  if (!config.f5Alerts?.enabled) return null;
+  if (!config.email.host || !config.email.user || !config.email.pass) {
+    onLog(
+      "warn",
+      "📧 F5 alert email NOT sent: EMAIL_HOST/EMAIL_USER/EMAIL_PASS incomplete in .env",
+    );
+    return null;
+  }
+  if (!config.f5Alerts.to?.length) {
+    onLog("warn", "📧 F5 alert email NOT sent: F5_ALERT_TO is empty");
+    return null;
+  }
+  return buildTransporter(onLog);
+};
+
+const sendF5AlertEmail = async (event, onLog = noopLog) => {
+  const transporter = await getF5AlertTransporter(onLog);
+  if (!transporter) return false;
+  const { subject, text } = buildF5AlertEmail(event);
+  try {
+    await transporter.sendMail({
+      from: config.email.from || config.email.user,
+      to: config.f5Alerts.to,
+      subject,
+      text,
+    });
+    onLog(
+      "info",
+      `📧 F5 alert email sent — "${subject}" (${config.f5Alerts.to.length} destinataire(s))`,
+    );
+    return true;
+  } catch (err) {
+    onLog("error", `📧 F5 alert email FAILED — "${subject}": ${err.message}`);
+    return false;
+  }
+};
+
+/** Forget the detection-dedupe cache (tests / a new run). */
+export const resetF5AlertState = () => {
+  _f5DetectionSeen.clear();
+};
+
+/**
+ * Email the team about an F5 event (detection / recovery / fuse / stop / test).
+ * - fills LTA + DUM context from setCurrentLta()/setCurrentDum() when absent;
+ * - dedupes detection alerts (same support ID, or same kind within 8 s) so a
+ *   refusal seen by both the wire watcher and a DOM check sends ONE email;
+ * - serialises SMTP sends in a queue and NEVER throws (alerting must not break
+ *   the automation). Returns a Promise<boolean> (true = email sent).
+ */
+export const notifyF5Event = (event = {}, onLog = noopLog) => {
+  try {
+    const now = Date.now();
+    const ev = {
+      ...event,
+      at: event.at || now,
+      host: event.host || os.hostname(),
+    };
+    if (ev.ltaRef == null && _currentLta) ev.ltaRef = _currentLta.ltaRef;
+    if (ev.dumCount == null && _currentLta) ev.dumCount = _currentLta.dumCount;
+    if (ev.dumNumber == null && _currentDum) ev.dumNumber = _currentDum.dumNumber;
+    if (ev.attempt == null && _currentDum) ev.attempt = _currentDum.attempt;
+
+    if (ev.phase === "detection") {
+      const keys = [`${ev.kind || "f5"}|${Math.floor(now / 8000)}`];
+      if (ev.supportId) keys.push(`sid:${ev.supportId}`);
+      // A DOM check runs in polling loops: once it alerted for this kind on a
+      // stuck refusal page, never re-alert every 8 s (3-minute memory).
+      if (ev.origin === "dom") keys.push(`${ev.kind || "f5"}|domstate`);
+      const seen = keys.some((k) => {
+        const t = _f5DetectionSeen.get(k);
+        const ttl = k.endsWith("|domstate") ? 3 * 60 * 1000 : 15 * 60 * 1000;
+        return t && now - t < ttl;
+      });
+      if (seen) {
+        onLog("debug", "📧 F5 detection alert already sent for this event — duplicate skipped");
+        return Promise.resolve(false);
+      }
+      for (const k of keys) _f5DetectionSeen.set(k, now);
+      if (_f5DetectionSeen.size > 300) {
+        for (const [k, t] of _f5DetectionSeen) {
+          if (now - t > 15 * 60 * 1000) _f5DetectionSeen.delete(k);
+        }
+      }
+    }
+
+    _f5AlertChain = _f5AlertChain
+      .then(() => sendF5AlertEmail(ev, onLog))
+      .catch((err) => {
+        onLog("error", `📧 F5 alert email error: ${err.message}`);
+        return false;
+      });
+    return _f5AlertChain;
+  } catch (err) {
+    try {
+      onLog("error", `📧 F5 alert error: ${err.message}`);
+    } catch {}
+    return Promise.resolve(false);
   }
 };

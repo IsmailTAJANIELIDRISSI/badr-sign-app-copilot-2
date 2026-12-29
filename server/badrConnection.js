@@ -4,6 +4,7 @@ import { spawn, spawnSync } from "child_process";
 import { chromium } from "playwright";
 import { config } from "./config.js";
 import { logger } from "./logger.js";
+import { notifyF5Event } from "./notifications.js";
 import { humanPause, humanType } from "./human.js";
 import {
   installHumanLayer,
@@ -14,6 +15,7 @@ import {
   BadrF5Error,
   badrNetHookInit,
   isRejectedPage,
+  isF5Error,
   recoverHome,
   pageState,
   screenInfo,
@@ -63,6 +65,29 @@ export class BADRConnection {
   }
 
   /**
+   * Email the team about an F5 detection / recovery / fuse / stop event
+   * (server/notifications.js notifyF5Event). Fire-and-forget: never throws,
+   * never slows the automation. LTA + DUM context is filled by notifications.
+   */
+  notifyF5(event) {
+    try {
+      notifyF5Event(
+        {
+          ...event,
+          sinceProgress: event.sinceProgress ?? this.f5RefusalsSinceProgress,
+          totalRefusals: this.f5Refusals,
+          fuseLimit: config.f5?.fuseRefusals ?? 8,
+          stickyAttempts: this.stickyRejections,
+          stickyMax: config.f5?.maxStickyRejections ?? 2,
+          relogins: this.reloginCount,
+          maxRelogins: config.f5?.maxReconnectsPerRun ?? 1,
+        },
+        this.f5UiLog || (() => {}),
+      ).catch(() => {});
+    } catch {}
+  }
+
+  /**
    * True when the current page is F5 ASM's « Request Rejected » page.
    * On this BADR portal that page is bound to the profile's ASM cookies
    * (TSPD_101 / TS* / JSESSIONID): clearing the cookies + ONE reload brings the
@@ -73,6 +98,16 @@ export class BADRConnection {
       const r = await isRejectedPage(this.page);
       if (!r.rej) return false;
       if (r.sid) this.lastSupportId = r.sid;
+      // DOM-detected rejection (the wire watcher may have missed it, e.g. a
+      // cached page): alert the team too — deduped by support ID.
+      this.notifyF5?.({
+        phase: "detection",
+        kind: "rejected",
+        supportId: r.sid || "",
+        url: "DOM (Request Rejected page)",
+        source: "isF5Rejected",
+        origin: "dom",
+      });
       return true;
     } catch {
       return false;
@@ -110,6 +145,19 @@ export class BADRConnection {
   async loginPageState() {
     try {
       const st = await pageState(this.page);
+      if (st.state === "rejected" || st.state === "challenge") {
+        this.notifyF5?.({
+          phase: "detection",
+          kind: st.state,
+          supportId:
+            st.state === "challenge"
+              ? this.lastF5ChallengeInfo?.supportId || ""
+              : "",
+          url: "DOM (loginPageState)",
+          source: "loginPageState",
+          origin: "dom",
+        });
+      }
       return st.state;
     } catch {
       return "unknown";
@@ -297,6 +345,16 @@ export class BADRConnection {
         );
         // Archive the last XHRs to logs/badr_f5_evidence_*.json (Python _f5_evidence).
         dumpF5Evidence(page, info).catch(() => {});
+        // Every F5 refusal / challenge is emailed to the team (even when the
+        // automation recovers by itself). Deduped by support ID in notifications.
+        this.notifyF5?.({
+          phase: "detection",
+          kind: info.kind,
+          supportId: info.supportId,
+          url: info.url,
+          source: info.source,
+          at: info.at,
+        });
         const fuse = config.f5?.fuseRefusals ?? 8;
         if (this.f5RefusalsSinceProgress >= fuse && !this.f5FuseAt) {
           this.f5FuseAt = info.at;
@@ -304,6 +362,13 @@ export class BADRConnection {
             { count: this.f5RefusalsSinceProgress, ...info },
             "F5 fuse tripped — too many refusals without progress; the run will stop",
           );
+          this.notifyF5?.({
+            phase: "fuse",
+            kind: "fuse",
+            supportId: info.supportId,
+            url: info.url,
+            at: info.at,
+          });
         }
       } catch {
         /* a watcher error must never affect the page */
@@ -425,10 +490,21 @@ export class BADRConnection {
     if (await this.isF5Rejected()) {
       if (opts.atLoginPage) {
         // The recovery reload (cookies already cleared) was refused again → stop.
-        throw new BadrF5Error(
+        const err = new BadrF5Error(
           `F5 'Request Rejected' persists after clearing cookies (support ID ${this.lastSupportId || "?"})`,
           { kind: "sticky", supportId: this.lastSupportId || "" },
         );
+        this.notifyF5?.({
+          phase: "recovery",
+          action: "login-page-clear",
+          outcome: "failed",
+          kind: "sticky",
+          supportId: this.lastSupportId || "",
+          stage: "login (reload après effacement des cookies)",
+          error: err.message,
+          stop: true,
+        });
+        throw err;
       }
       logger.warn(
         { supportId: this.lastSupportId || "?" },
@@ -440,12 +516,31 @@ export class BADRConnection {
       if (await this.isF5Rejected()) {
         // Second rejection after the ONE allowed cookie-clear + reload → stop
         // (the Python app reports a block here, it does not loop).
-        throw new BadrF5Error(
+        const err = new BadrF5Error(
           `F5 'Request Rejected' persists after clearing cookies (support ID ${this.lastSupportId || "?"})`,
           { kind: "sticky", supportId: this.lastSupportId || "" },
         );
+        this.notifyF5?.({
+          phase: "recovery",
+          action: "login-page-clear",
+          outcome: "failed",
+          kind: "sticky",
+          supportId: this.lastSupportId || "",
+          stage: "login (reload après effacement des cookies)",
+          error: err.message,
+          stop: true,
+        });
+        throw err;
       }
       logger.info("Login page reloaded without F5 rejection");
+      this.notifyF5?.({
+        phase: "recovery",
+        action: "login-page-clear",
+        outcome: "success",
+        kind: "sticky",
+        supportId: this.lastSupportId || "",
+        stage: "login (ouverture)",
+      });
     }
 
     // Persistent profile: a leftover BADR session may land directly on Accueil.
@@ -453,9 +548,24 @@ export class BADRConnection {
     if (state === "challenge") {
       // F5 JS challenge (« Please enable JavaScript ») served as the document:
       // ONE reload runs the TSPD script → login form / Accueil / rejected.
+      const challengeSid =
+        this.lastF5ChallengeInfo?.supportId || this.lastSupportId || "";
       logger.warn("F5 JS challenge on the login URL — one reload (TSPD script)");
-      await solveChallengeByReload(this.page, 30000);
+      const challengeOk = await solveChallengeByReload(this.page, 30000);
       state = await this.loginPageState();
+      this.notifyF5?.({
+        phase: "recovery",
+        action: "challenge-reload",
+        outcome:
+          !challengeOk || state === "rejected" || state === "challenge"
+            ? "failed"
+            : "success",
+        kind: "challenge",
+        supportId: challengeSid,
+        stage: "login (challenge JS)",
+        state,
+        stop: state === "rejected",
+      });
     }
     if (state === "rejected") {
       throw new BadrF5Error(
@@ -481,6 +591,7 @@ export class BADRConnection {
     // error message) instead of a blind sleep.
     let outcome = await this.submitLogin();
     let dismissedOldSession = false;
+    let loginAfterF5Recovery = false;
     // Outcome loop. It only re-enters for two bounded cases:
     //   • "login" right after dismissing the old-session prompt → one retry;
     //   • "rejected": F5 « Request Rejected » answered the login POST (the form
@@ -548,6 +659,7 @@ export class BADRConnection {
           "F5 « Request Rejected » as the answer to the login POST — sticky recovery (clear cookies + one reload), then login again",
         );
         const st = await this.recoverStickyRejection("login POST refusé par F5");
+        loginAfterF5Recovery = true;
         if (st === "home") {
           outcome = "home";
           break;
@@ -567,11 +679,34 @@ export class BADRConnection {
 
     if (outcome !== "home") {
       const msgs = await this.loginMessages();
-      throw new Error(
+      const err = new Error(
         `BADR login failed (state=${outcome}${msgs.length ? `, message: ${msgs.join(" | ")}` : ""})`,
       );
+      if (loginAfterF5Recovery) {
+        this.notifyF5?.({
+          phase: "recovery",
+          action: "login-after-f5",
+          outcome: "failed",
+          kind: "login",
+          supportId: this.lastSupportId || "",
+          stage: "login (après récupération F5)",
+          error: err.message,
+          stop: true,
+        });
+      }
+      throw err;
     }
     logger.info("BADR login successful — Accueil loaded");
+    if (loginAfterF5Recovery) {
+      this.notifyF5?.({
+        phase: "recovery",
+        action: "login-after-f5",
+        outcome: "success",
+        kind: "login",
+        supportId: this.lastSupportId || "",
+        stage: "login (après récupération F5)",
+      });
+    }
     await this.noteProgress();
   }
 
@@ -756,10 +891,23 @@ export class BADRConnection {
     const max = config.f5?.maxStickyRejections ?? 2;
     const supportId = this.lastSupportId || this.lastF5XhrInfo?.supportId || "";
     if (this.stickyRejections > max) {
-      throw new BadrF5Error(
+      const err = new BadrF5Error(
         `F5 « Request Rejected » répété (${this.stickyRejections}e fois depuis la dernière progression, support ID ${supportId || "?"}) → arrêt`,
         { kind: "sticky", supportId },
       );
+      this.notifyF5?.({
+        phase: "recovery",
+        action: "sticky",
+        outcome: "failed",
+        kind: "sticky",
+        supportId,
+        reason,
+        attempt: this.stickyRejections,
+        max,
+        error: err.message,
+        stop: true,
+      });
+      throw err;
     }
     logger.warn(
       { reason, n: this.stickyRejections, max, supportId: supportId || "?" },
@@ -771,39 +919,66 @@ export class BADRConnection {
         `F5 sticky recovery ${this.stickyRejections}/${max} (${reason}) — clearing profile cookies + one login reload (support ID ${supportId || "?"})`,
       );
     } catch {}
-    await this.clearProfileCookies();
-    await this.page.waitForTimeout(800);
-    await this.gotoLoginPage(); // BadrF5Error kind ipblock propagates as-is
-    await this.page.waitForTimeout(1200);
-    if (await this.isF5Rejected()) {
-      throw new BadrF5Error(
-        `F5 « Request Rejected » persiste après effacement des cookies (support ID ${this.lastSupportId || "?"}) → arrêt`,
-        { kind: "sticky", supportId: this.lastSupportId || supportId },
-      );
-    }
-    let st = await this.loginPageState();
-    if (st === "challenge") {
-      // Fresh TSPD cookie: one more reload runs the script → login / home.
-      await solveChallengeByReload(this.page, 45000);
-      st = await this.loginPageState();
-      if (st === "rejected") {
+    try {
+      await this.clearProfileCookies();
+      await this.page.waitForTimeout(800);
+      await this.gotoLoginPage(); // BadrF5Error kind ipblock propagates as-is
+      await this.page.waitForTimeout(1200);
+      if (await this.isF5Rejected()) {
         throw new BadrF5Error(
-          `F5 « Request Rejected » après rechargement suivant le challenge (support ID ${this.lastSupportId || "?"}) → arrêt`,
+          `F5 « Request Rejected » persiste après effacement des cookies (support ID ${this.lastSupportId || "?"}) → arrêt`,
           { kind: "sticky", supportId: this.lastSupportId || supportId },
         );
       }
-    }
-    logger.info(
-      { state: st, n: this.stickyRejections },
-      "✓ Sticky F5 rejection cleared (cookies cleared + one reload)",
-    );
-    try {
-      this.f5UiLog?.(
-        "info",
-        `✓ F5 sticky recovery ${this.stickyRejections}/${max}: cookie clear + reload reached ${st}`,
+      let st = await this.loginPageState();
+      if (st === "challenge") {
+        // Fresh TSPD cookie: one more reload runs the script → login / home.
+        await solveChallengeByReload(this.page, 45000);
+        st = await this.loginPageState();
+        if (st === "rejected") {
+          throw new BadrF5Error(
+            `F5 « Request Rejected » après rechargement suivant le challenge (support ID ${this.lastSupportId || "?"}) → arrêt`,
+            { kind: "sticky", supportId: this.lastSupportId || supportId },
+          );
+        }
+      }
+      logger.info(
+        { state: st, n: this.stickyRejections },
+        "✓ Sticky F5 rejection cleared (cookies cleared + one reload)",
       );
-    } catch {}
-    return st;
+      try {
+        this.f5UiLog?.(
+          "info",
+          `✓ F5 sticky recovery ${this.stickyRejections}/${max}: cookie clear + reload reached ${st}`,
+        );
+      } catch {}
+      this.notifyF5?.({
+        phase: "recovery",
+        action: "sticky",
+        outcome: "success",
+        kind: "sticky",
+        supportId: this.lastSupportId || supportId,
+        reason,
+        state: st,
+        attempt: this.stickyRejections,
+        max,
+      });
+      return st;
+    } catch (err) {
+      this.notifyF5?.({
+        phase: "recovery",
+        action: "sticky",
+        outcome: "failed",
+        kind: "sticky",
+        supportId: this.lastSupportId || supportId,
+        reason,
+        attempt: this.stickyRejections,
+        max,
+        error: err?.message || String(err),
+        stop: true,
+      });
+      throw err;
+    }
   }
 
   /**
@@ -812,20 +987,44 @@ export class BADRConnection {
    * session this never consumes the reconnect budget (R15 / §11.4 / §13.1).
    */
   async recoverStickyAccueil(reason) {
+    const supportId = this.lastSupportId || this.f5LastInfo?.supportId || "";
+    // Step 1: cookie-clear + one reload (notifies its own outcome, or throws).
     const st = await this.recoverStickyRejection(reason);
-    if (st === "login" || st === "session") {
-      await this.navigateAndLogin({ atLoginPage: true });
+    try {
+      if (st === "login" || st === "session") {
+        await this.navigateAndLogin({ atLoginPage: true });
+      }
+      const after = await screenInfo(this.page);
+      if (after.shell === "home") {
+        if (!after.onAccueil) await recoverHome(this.page).catch(() => false);
+        logger.info("✓ Back on BADR Accueil (sticky rejection cleared)");
+        this.notifyF5?.({
+          phase: "recovery",
+          action: "accueil-after-f5",
+          outcome: "success",
+          kind: "sticky",
+          supportId: this.lastSupportId || supportId,
+          reason,
+        });
+        return;
+      }
+      throw new BadrF5Error(
+        `Impossible de revenir sur l'Accueil BADR après effacement des cookies (état=${await this.loginPageState()}, support ID ${this.lastSupportId || "?"})`,
+        { kind: "sticky", supportId: this.lastSupportId || "" },
+      );
+    } catch (err) {
+      this.notifyF5?.({
+        phase: "recovery",
+        action: "accueil-after-f5",
+        outcome: "failed",
+        kind: isF5Error(err) ? err.kind : "sticky",
+        supportId: this.lastSupportId || supportId,
+        reason,
+        error: err?.message || String(err),
+        stop: true,
+      });
+      throw err;
     }
-    const after = await screenInfo(this.page);
-    if (after.shell === "home") {
-      if (!after.onAccueil) await recoverHome(this.page).catch(() => false);
-      logger.info("✓ Back on BADR Accueil (sticky rejection cleared)");
-      return;
-    }
-    throw new BadrF5Error(
-      `Impossible de revenir sur l'Accueil BADR après effacement des cookies (état=${await this.loginPageState()}, support ID ${this.lastSupportId || "?"})`,
-      { kind: "sticky", supportId: this.lastSupportId || "" },
-    );
   }
 
   /**
@@ -912,17 +1111,43 @@ export class BADRConnection {
     if (info.shell === "challenge") {
       // F5 JS challenge page on top: ONE full reload runs the TSPD script and
       // lands on Accueil / login / a Request Rejected page.
+      const challengeSid =
+        this.lastF5ChallengeInfo?.supportId || this.lastSupportId || "";
       logger.warn("F5 JS challenge page — one reload (TSPD script)");
       if (await recoverHome(this.page)) {
         logger.info("✓ Back on BADR Accueil after challenge reload");
+        this.notifyF5?.({
+          phase: "recovery",
+          action: "challenge-reload",
+          outcome: "success",
+          kind: "challenge",
+          supportId: challengeSid,
+        });
         return;
       }
       info = await screenInfo(this.page);
       if (info.shell === "home") {
         if (!info.onAccueil) await recoverHome(this.page).catch(() => false);
         logger.info("✓ Back on BADR Accueil after challenge reload (home shell)");
+        this.notifyF5?.({
+          phase: "recovery",
+          action: "challenge-reload",
+          outcome: "success",
+          kind: "challenge",
+          supportId: challengeSid,
+          state: info.shell,
+        });
         return;
       }
+      this.notifyF5?.({
+        phase: "recovery",
+        action: "challenge-reload",
+        outcome: "failed",
+        kind: "challenge",
+        supportId: challengeSid,
+        state: info.shell,
+        stop: info.shell === "rejected",
+      });
     }
 
     if (info.shell === "rejected") {
@@ -947,11 +1172,8 @@ export class BADRConnection {
     const state1 = await this.loginPageState();
     if (state1 === "rejected") {
       // Rejection appeared between reads — same sticky recovery.
-      const st = await this.recoverStickyRejection("Accueil demandé (rejet tardif)");
-      if (st === "login" || st === "session") {
-        await this.navigateAndLogin({ atLoginPage: true });
-      }
-      if ((await screenInfo(this.page)).onAccueil) return;
+      await this.recoverStickyAccueil("Accueil demandé (rejet tardif)");
+      return;
     }
     throw new BadrF5Error(
       `Impossible de revenir sur l'Accueil BADR (état=${await this.loginPageState()}, support ID ${this.lastSupportId || "?"})`,

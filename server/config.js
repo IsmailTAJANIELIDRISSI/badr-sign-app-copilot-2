@@ -56,6 +56,10 @@ const toList = (value, fallback = []) => {
 // Consequence: a machine with no EMAIL_TO sends NO email (logged loudly). That
 // is deliberate — better a visible no-send than silently mailing wrong people.
 // The production list to paste into .env is in .env.example.
+//
+// EXCEPTION: `f5Alerts.to` below is the fixed on-call list (same on every
+// machine) for F5 « Request Rejected » / JS-challenge detection + automatic
+// recovery + stop alerts. It is still overridable with F5_ALERT_TO in .env.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const config = {
@@ -108,6 +112,20 @@ export const config = {
     // under Gmail's send limit and the usual recipient-side limits. An LTA whose
     // PDFs exceed this is split into several emails ("[1/2]", "[2/2]", ...).
     maxAttachMb: toFloat(process.env.EMAIL_MAX_ATTACH_MB, 18),
+  },
+  // F5 BIG-IP ASM alert emails (notifications.notifyF5Event): one email for
+  // EVERY refusal/challenge detected, EVERY automatic recovery outcome (even
+  // when the script recovers silently), the fuse and any F5 stop. Uses the
+  // SMTP account above (EMAIL_HOST/USER/PASS) but is INDEPENDENT of
+  // EMAIL_ENABLED and EMAIL_TO so the team is warned on every machine.
+  // Fixed on-call list; override with F5_ALERT_TO, disable with
+  // F5_ALERT_ENABLED=false.
+  f5Alerts: {
+    enabled: toBool(process.env.F5_ALERT_ENABLED, true),
+    to: toList(process.env.F5_ALERT_TO, [
+      "ismail.tajani@medafrica-log.com",
+      "medafrica.logistics.express@gmail.com",
+    ]),
   },
   // Import tab, Gmail source: the Gmail account that SENDS the "LTA Complet"
   // emails is read over IMAP. It is the same account as the SMTP one above, so
