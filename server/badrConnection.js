@@ -88,6 +88,34 @@ export class BADRConnection {
   }
 
   /**
+   * If an F5 event (refusal or JS challenge) was seen at/after `since`, the
+   * recovery that just succeeded WAS an F5 recovery → email the team the
+   * « RÉCUPÉRATION OK » outcome for the detection they already received.
+   * (17:33 case: « Accueil button → one reload » in navigateToAccueil got a
+   * challenge page, the TSPD reload landed on Accueil inside recoverHome() and
+   * no recovery mail was sent — only the detection mail.)
+   */
+  notifyF5RecoveredSince(since, action, extra = {}) {
+    try {
+      if (typeof this.f5Since !== "function" || !this.f5Since(since)) {
+        return false;
+      }
+      const info = this.f5LastInfo || {};
+      this.notifyF5?.({
+        phase: "recovery",
+        action,
+        outcome: "success",
+        kind: info.kind || "challenge",
+        supportId: info.supportId || this.lastSupportId || "",
+        ...extra,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * True when the current page is F5 ASM's « Request Rejected » page.
    * On this BADR portal that page is bound to the profile's ASM cookies
    * (TSPD_101 / TS* / JSESSIONID): clearing the cookies + ONE reload brings the
@@ -464,6 +492,10 @@ export class BADRConnection {
    * Edge restart, no retry: stop and let the cooldown expire (do NOT hammer).
    */
   async gotoLoginPage() {
+    // Natural page transition (Python pre_navigation / post_load_pause): small
+    // mouse move + short pause before the goto, short reading pause after the
+    // load. Best effort — the human layer never throws here.
+    if (this.human) await this.human.preNavigation(this.page).catch(() => {});
     try {
       await this.page.goto(config.badr.url, { waitUntil: "domcontentloaded" });
     } catch (navErr) {
@@ -476,6 +508,7 @@ export class BADRConnection {
       }
       throw navErr;
     }
+    if (this.human) await this.human.postLoadPause().catch(() => {});
   }
 
   async navigateAndLogin(opts = {}) {
@@ -1087,8 +1120,12 @@ export class BADRConnection {
         { decl: info.decl, busy: info.busy, iframes: info.iframes.map((i) => i.href) },
         "Not on Accueil content — Accueil button / one reload (F5 rules)",
       );
+      const f5Start = Date.now();
       if (await recoverHome(this.page)) {
         logger.info("✓ Back on BADR Accueil (content iframe cleared)");
+        this.notifyF5RecoveredSince(f5Start, "accueil-after-f5", {
+          stage: "retour Accueil (bouton Accueil / 1 reload)",
+        });
         return;
       }
       // The reload itself can be answered by F5 (rejected/challenge) or land on
@@ -1163,8 +1200,12 @@ export class BADRConnection {
       await this.ensureSession(`Accueil demandé (état=${info.shell})`);
       const after2 = await screenInfo(this.page);
       if (after2.shell === "home") {
+        const f5Start2 = Date.now();
         if (!after2.onAccueil) await recoverHome(this.page).catch(() => false);
         logger.info("✓ Back on BADR Accueil after reconnect (home shell)");
+        this.notifyF5RecoveredSince(f5Start2, "accueil-after-f5", {
+          stage: "retour Accueil après reconnexion",
+        });
         return;
       }
     }
