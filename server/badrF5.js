@@ -18,7 +18,7 @@
 
 import fs from "fs-extra";
 import path from "path";
-import { clickHuman } from "./humanLayer.js";
+import { clickHuman, getHumanLayer } from "./humanLayer.js";
 
 export const F5_REJECT_MAX_HTML = 60000;
 export const F5_CHALLENGE_MAX_HTML = 30000;
@@ -621,13 +621,18 @@ export async function stopPageLoad(page) {
  * Returns true when the shell menu is back (home); false on login page /
  * session prompt / sticky rejection / timeout.
  */
-export async function solveChallengeByReload(page, timeoutMs = 45000) {
+export async function solveChallengeByReload(page, timeoutMs = 45000, opts = {}) {
+  // Human-layer naturalness around the reload (Python pre_navigation /
+  // post_load_pause): small mouse move + short pause before reloading, short
+  // reading pause once the page is back. Best effort — the layer never throws.
+  const human = opts.human !== undefined ? opts.human : getHumanLayer();
   try {
     page.removeAllListeners("dialog");
   } catch {}
   page.on("dialog", (d) => d.accept().catch(() => {}));
   const url = page.url();
   let committed = false;
+  if (human) await human.preNavigation(page).catch(() => {});
   try {
     await page.reload({ waitUntil: "commit", timeout: 20000 });
     committed = true;
@@ -656,6 +661,7 @@ export async function solveChallengeByReload(page, timeoutMs = 45000) {
       const shellOnlyOk = !si.busy && Date.now() - homeAt >= 5000;
       if (accueilStreak >= 2 || shellOnlyOk) {
         await stopPageLoad(page);
+        if (human) await human.postLoadPause().catch(() => {});
         return true;
       }
       continue;
@@ -671,6 +677,7 @@ export async function solveChallengeByReload(page, timeoutMs = 45000) {
   const fin = await pageState(page);
   if (fin.state === "home") {
     await stopPageLoad(page);
+    if (human) await human.postLoadPause().catch(() => {});
     return true;
   }
   return false;
@@ -747,7 +754,7 @@ export async function recoverHome(page, opts = {}) {
 
   // ONE full reload: the TSPD script runs as a document, sets its cookie and
   // BADR lands back on Accueil ("just refresh it will go home automatically").
-  if (await solveChallengeByReload(page, opts.reloadMs ?? 45000)) {
+  if (await solveChallengeByReload(page, opts.reloadMs ?? 45000, { human: opts.human })) {
     const after = await screenInfo(page);
     if (after.shell === "home" && after.onAccueil) {
       await stopPageLoad(page);

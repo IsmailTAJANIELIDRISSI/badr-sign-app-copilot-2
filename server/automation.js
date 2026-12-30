@@ -422,9 +422,14 @@ const recoverFromBadrInternalError = async (conn, onLog) => {
 
   onLog("warn", "Recovering from BADR internal error: refreshing page...");
 
+  // Natural reload (Python pre_navigation / post_load_pause): the human layer
+  // moves the mouse + pauses a moment before reloading and reads the page a
+  // moment after it lands. Best effort — never blocks the recovery.
+  if (conn.human) await conn.human.preNavigation(page).catch(() => {});
   await page
     .reload({ waitUntil: "domcontentloaded", timeout: config.timeout })
     .catch(() => null);
+  if (conn.human) await conn.human.postLoadPause().catch(() => {});
   await page.waitForTimeout(800);
 
   // A plain refresh of hab_index with a live session lands straight back on
