@@ -13,6 +13,10 @@ import { config } from "./config.js";
 // A no-op logger so callers may omit onLog.
 const noopLog = () => {};
 
+// Name of this app, shown in every alert email subject + body so the team can
+// tell the apps apart (several apps send notifications to the same mailboxes).
+export const APP_NAME = "Signature app";
+
 let _transporter = null;
 
 /**
@@ -310,7 +314,7 @@ export const captureScreenshot = async (label, onLog = noopLog) => {
 /**
  * Send the "Signature Failed" email with a screenshot of the current interface.
  *
- * Subject: Signature Failed LTA N°{ref} ({n} DUM)
+ * Subject: [Signature app] Signature Failed LTA N°{ref} ({n} DUM)
  * Body:    the screenshot, inline (plus the failure reason).
  *
  * @returns {Promise<boolean>} true if the email was actually sent.
@@ -326,9 +330,9 @@ export const sendLtaFailedEmail = async ({
   const transporter = await getTransporter(onLog);
   if (!transporter) return false;
 
-  const subject = `Signature Failed LTA N°${ltaRef} (${dumCount} DUM)`;
+  const subject = `[${APP_NAME}] Signature Failed LTA N°${ltaRef} (${dumCount} DUM)`;
   const attachments = [];
-  let html = `<p>${reason || "Signing did not complete."}</p>`;
+  let html = `<p><b>Application : ${APP_NAME}</b></p><p>${reason || "Signing did not complete."}</p>`;
 
   if (screenshotPath && (await fs.pathExists(screenshotPath))) {
     const isDesktop = screenshotSource === "desktop";
@@ -541,11 +545,12 @@ export const buildF5AlertEmail = (event = {}) => {
     tag = kindLabel;
   }
 
-  let subject = `[BADR F5] ${tag} — ${sidLabel}`;
+  let subject = `[${APP_NAME}] [BADR F5] ${tag} — ${sidLabel}`;
   if (where) subject += ` — ${where}`;
   if (subject.length > 200) subject = `${subject.slice(0, 197)}...`;
 
   const lines = [];
+  lines.push(`Application : ${APP_NAME}`);
   lines.push(`Événement   : ${phaseLabel}`);
   lines.push(`Heure       : ${when.toLocaleString("fr-FR")} (${when.toISOString()})`);
   lines.push(`Poste       : ${e.host || os.hostname()}`);
